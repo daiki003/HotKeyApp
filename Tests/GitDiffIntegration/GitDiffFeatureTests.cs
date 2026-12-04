@@ -97,10 +97,9 @@ internal static partial class Program
                 await vm.SearchAsync();
                 Check(vm.SearchResults.Select(result => result.File.Path).Distinct().Count() == 4, "ステージ済み・未ステージ・削除・未追跡を全差分検索");
                 var result = vm.SearchResults.First(match => match.File.Path == "z/a.txt");
-                vm.SelectedSearchResult = result;
-                await WaitForAsync(() => displayedMatch == result);
+                for (int i = 0; i < vm.SearchResults.IndexOf(result); i++) await vm.NextSearchResultAsync(1);
                 var diffView = (GitDiffTextView)view.FindName("DiffLines");
-                Check(FindVisuals<TextBox>(diffView).Single().SelectedText == "NEEDLE", "検索結果を選ぶと該当ファイルの一致文字を選択して強調");
+                Check(displayedMatch == result && FindVisuals<TextBox>(diffView).Single().SelectedText == "NEEDLE", "検索結果を巡回すると該当ファイルの一致文字を選択して強調");
                 vm.SelectedModeIndex = (int)GitDiffMode.BaseBranch;
                 await WaitForAsync(() => !vm.IsBusy && vm.Files.All(file => file.IsReadOnly));
                 Check(!vm.CanStageLines && !vm.CanDiscardFile && !vm.CanCommitStagedChanges && vm.SearchResults.Count == 0, "比較モードでは作業変更操作を無効化し検索結果を破棄");
@@ -125,8 +124,134 @@ internal static partial class Program
             }
             finally { window.Close(); }
         }
+        await TestSplitDiffAndSearchAsync(workspace);
         await TestBaseUpdateAsync(workspace);
+        await TestRefreshOnlyBaseAsync(workspace);
         await TestComparisonEdgesAsync(workspace);
+        await TestLargeModeSwitchAsync(workspace);
+    }
+
+    private static async Task TestSplitDiffAndSearchAsync(string workspace)
+    {
+        string path = InitFeatureRepository(workspace, "split-diff");
+        string before = "context start\n変更前 needle\n" + string.Join('\n', Enumerable.Range(2, 39).Select(i => $"old {i}")) + "\ncontext end\n";
+        string after = "context start\n" + string.Join('\n', Enumerable.Range(1, 42).Select(i => $"new {i}")) +
+            "\nneedle after " + new string('x', 160) + "\ncontext end\n";
+        using (var repository = new Repository(path)) CommitFile(repository, "sample.txt", before, "before");
+        File.WriteAllText(Path.Combine(path, "sample.txt"), after);
+        using var view = new GitDiffRepositoryView(path, 1200);
+        var window = new Window { Content = view, Width = 760, Height = 640 };
+        try
+        {
+            window.Show();
+            var vm = view.ViewModel;
+            await WaitForAsync(() => !vm.IsBusy && vm.Lines.Count > 80);
+            var unified = (GitDiffTextView)view.FindName("DiffLines");
+            var left = (GitDiffTextView)view.FindName("BeforeDiffLines");
+            var toggle = (Button)view.FindName("DiffLayoutButton");
+            var rightText = FindVisuals<TextBox>(unified).Single();
+            var leftText = FindVisuals<TextBox>(left).Single();
+            Check(!left.IsVisible && rightText.Text.Contains("変更前 needle") && rightText.Text.Contains("needle after"), "初期表示は統合差分");
+            toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            window.UpdateLayout();
+            var oldRows = leftText.Text.Split("\r\n");
+            var newRows = rightText.Text.Split("\r\n");
+            Check(left.IsVisible && Equals(toggle.Content, "統合表示") && oldRows.Length == newRows.Length &&
+                oldRows[1] == newRows[1] && oldRows[2] == "変更前 needle" && newRows[2] == "new 1" &&
+                oldRows[^2] == "" && newRows[^2].StartsWith("needle after") && oldRows[^1] == newRows[^1],
+                "左右比較で変更前後を振り分け、行数が違っても前後の文脈を揃える");
+            await WaitForAsync(() => FindVisuals<Button>(left).Any(button => button.Name == "OpenDiffLineButton") &&
+                FindVisuals<Button>(unified).Any(button => button.Name == "OpenDiffLineButton"));
+            var leftBounds = leftText.GetRectFromCharacterIndex(leftText.GetCharacterIndexFromLineIndex(3));
+            var rightBounds = rightText.GetRectFromCharacterIndex(rightText.GetCharacterIndexFromLineIndex(3));
+            Check(Math.Abs(leftBounds.Top - rightBounds.Top) < 0.1, "日本語の変更行を含んでも左右の表示位置が揃う");
+            SavePreview(window, "diff-split-minimum-width.png");
+
+            var search = (TextBox)view.FindName("DiffSearchBox");
+            int jumps = 0;
+            vm.SearchMatchRequested += _ => jumps++;
+            search.Focus();
+            search.Text = "needle";
+            await WaitForAsync(() => jumps == 1);
+            Check(leftText.SelectedText == "needle" && left.GetSelectedLineIndices().Single() == vm.SelectedSearchResult.LineIndex,
+                "検索語入力で削除行を選択し、元の差分行番号を保持する");
+            toggle.Focus();
+            leftText.ScrollToVerticalOffset(120);
+            await WaitForAsync(() => leftText.VerticalOffset > 0 && Math.Abs(leftText.VerticalOffset - rightText.VerticalOffset) < 0.1);
+            double offset = leftText.VerticalOffset;
+            search.Focus();
+            await Application.Current.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            Check(search.IsKeyboardFocused && jumps == 1 && leftText.VerticalOffset == offset && search.Text == "needle", "検索欄にフォーカスを戻しても移動しない");
+            PressArrow(window, search, System.Windows.Input.Key.F3);
+            await WaitForAsync(() => jumps == 2 && rightText.VerticalOffset > offset && Math.Abs(leftText.VerticalOffset - rightText.VerticalOffset) < 0.1);
+            Check(leftText.SelectionLength == 0 && rightText.SelectedText == "needle" && unified.GetSelectedLineIndices().Single() == vm.SelectedSearchResult.LineIndex,
+                "F3 で右側の追加行へ移動し、左右が連動する");
+            toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Check(!left.IsVisible && Equals(toggle.Content, "左右比較") && rightText.Text.Contains("変更前 needle") && jumps == 2,
+                "同じボタンで統合差分に戻り、検索は再実行されない");
+        }
+        finally { window.Close(); }
+    }
+
+    private static async Task TestLargeModeSwitchAsync(string workspace)
+    {
+        const int committedCount = 2000;
+        string path = InitFeatureRepository(workspace, "large-mode-switch");
+        string sha;
+        using (var repository = new Repository(path))
+        {
+            CommitFile(repository, "working.txt", "original\n", "initial");
+            repository.CreateBranch("base", repository.Head.Tip);
+            Directory.CreateDirectory(Path.Combine(path, "committed"));
+            for (int i = 0; i < committedCount; i++)
+                File.WriteAllText(Path.Combine(path, "committed", $"file-{i:D4}.txt"), "committed\n");
+            Commands.Stage(repository, "committed");
+            sha = repository.Commit("large commit", FeatureAuthor, FeatureAuthor).Sha;
+        }
+        File.WriteAllText(Path.Combine(path, "working.txt"), "modified\n");
+        var settings = new GitSettingsManager();
+        settings.SaveSettings(new GitSettings { RepositoryNameMappings = new() { new RepositoryNameMapping { Path = path, BaseBranch = "base" } } });
+
+        using var view = new GitDiffRepositoryView(path, 1200);
+        var window = new Window { Content = view, Width = 1280, Height = 920 };
+        try
+        {
+            window.Show();
+            var vm = view.ViewModel;
+            var modeSelector = (ComboBox)view.FindName("DiffModeSelector");
+            var fileList = (ListBox)view.FindName("FileList");
+            await WaitForAsync(() => !vm.IsBusy && vm.Lines.Any(line => line.Text == "modified"));
+            int notifications = 0;
+            vm.Files.CollectionChanged += (_, _) => notifications++;
+            vm.ShowCommit(sha);
+            await WaitForAsync(() => !vm.IsBusy && vm.Files.Count == committedCount && vm.Lines.Any(line => line.Text == "committed"));
+            Check(notifications <= 2, "大量のコミット差分をまとめて一覧に反映");
+
+            File.WriteAllText(Path.Combine(path, "untracked.txt"), "untracked\n");
+            notifications = 0;
+            modeSelector.SelectedIndex = (int)GitDiffMode.BaseBranch;
+            await WaitForAsync(() => !vm.IsBusy && vm.Files.Count == committedCount + 2 && vm.Lines.Any(line => line.Text == "committed"));
+            Check(notifications <= 2, "大量のベース差分をまとめて一覧に反映");
+            Check(vm.Files.Any(file => file.Path == "untracked.txt") && fileList.Items.Count == vm.Files.Count,
+                "大量のベース差分でも最新の未追跡ファイルと全件を一覧に表示");
+
+            var selected = vm.Files.Single(file => file.Path == "working.txt");
+            fileList.SelectedItem = selected;
+            await WaitForAsync(() => vm.Lines.Any(line => line.Text == "modified"));
+            File.WriteAllText(Path.Combine(path, "another.txt"), "new\n");
+            await vm.RefreshAsync();
+            Check(vm.Files.Count == committedCount + 3 && ReferenceEquals(vm.SelectedFile, selected) &&
+                  ReferenceEquals(fileList.SelectedItem, selected) && vm.Lines.Any(line => line.Text == "modified"),
+                "ファイルが増えたときも選択と差分表示を維持");
+            notifications = 0;
+            await vm.RefreshAsync();
+            Check(notifications == 0, "変更のない差分一覧は更新時に再構築しない");
+
+            modeSelector.SelectedIndex = (int)GitDiffMode.Uncommitted;
+            await WaitForAsync(() => !vm.IsBusy && vm.Files.Count == 3 && vm.Lines.Any(line => line.Text == "new"));
+            Check(vm.Files.All(file => !file.IsReadOnly), "大量の比較差分を表示した後も未コミットの差分へ戻れる");
+        }
+        finally { window.Close(); }
     }
 
     private static async Task TestComparisonEdgesAsync(string workspace)
@@ -135,21 +260,25 @@ internal static partial class Program
         using (var repository = new Repository(path))
         {
             CommitFile(repository, "recreated.txt", "original\n", "initial");
+            CommitFile(repository, "recreated-unchanged.txt", "same content\n", "unchanged source");
             CommitFile(repository, "old-name.txt", "renamed content\n", "rename source");
             CommitFile(repository, "deleted.txt", "deleted content\n", "delete source");
             repository.CreateBranch("base", repository.Head.Tip);
             File.Delete(Path.Combine(path, "recreated.txt"));
+            File.Delete(Path.Combine(path, "recreated-unchanged.txt"));
             File.Delete(Path.Combine(path, "deleted.txt"));
             File.Move(Path.Combine(path, "old-name.txt"), Path.Combine(path, "new-name.txt"));
             Commands.Stage(repository, "*");
             repository.Commit("delete and rename", FeatureAuthor, FeatureAuthor);
             File.WriteAllText(Path.Combine(path, "recreated.txt"), "recreated content\n");
+            File.WriteAllText(Path.Combine(path, "recreated-unchanged.txt"), "same content\n");
             File.WriteAllBytes(Path.Combine(path, "binary.bin"), new byte[] { 0, 1, 0, 3 });
         }
         var service = new GitDiffService(path);
         var files = service.ReadComparisonFiles(GitDiffMode.BaseBranch, "base", CancellationToken.None);
         var recreated = service.ReadDiff(files.Single(file => file.Path == "recreated.txt"), CancellationToken.None);
         Check(recreated.RawPatch.Contains("+recreated content") && recreated.RawPatch.Contains("-original"), "ベースに存在しブランチで削除後に未追跡として再作成されたファイルを比較");
+        Check(files.All(file => file.Path != "recreated-unchanged.txt"), "ベースと同じ内容で再作成されたファイルは差分なし");
         Check(files.Single(file => file.Path == "new-name.txt").OldPath == "old-name.txt", "ベース比較で名前変更を保持");
         Check(service.ReadDiff(files.Single(file => file.Path == "deleted.txt"), CancellationToken.None).Deleted == 1, "ベース比較で削除ファイルを表示");
         Check(service.ReadDiff(files.Single(file => file.Path == "binary.bin"), CancellationToken.None).Message.Contains("バイナリ"), "ベース比較でバイナリを識別");
@@ -258,5 +387,84 @@ internal static partial class Program
         await new GitBaseUpdateService(path).UpdateAsync(baseName);
         using (var repository = new Repository(path))
             Check(repository.Head.Tip.Sha == remoteSha && !repository.Stashes.Any(), "ベースの追跡先をfetchして最新のコミットを取り込み、差分なしの場合はスタッシュを作らない");
+    }
+
+    private static async Task TestRefreshOnlyBaseAsync(string workspace)
+    {
+        string remotePath = Path.Combine(workspace, "refresh-base-remote.git");
+        Repository.Init(remotePath, true);
+        string path = InitFeatureRepository(workspace, "refresh-base-local");
+        string baseName, initialSha, featureSha;
+        using (var repository = new Repository(path))
+        {
+            initialSha = CommitFile(repository, "shared.txt", "initial\n", "initial").Sha;
+            baseName = repository.Head.FriendlyName;
+            repository.Network.Remotes.Add("origin", remotePath);
+        }
+        await new GitBranchService(path).PushCurrentBranchAsync();
+        string peerPath = Path.Combine(workspace, "refresh-base-peer");
+        Repository.Clone(remotePath, peerPath, new CloneOptions { BranchName = baseName });
+        string remoteSha;
+        using (var peer = new Repository(peerPath)) remoteSha = CommitFile(peer, "remote.txt", "base update\n", "remote update").Sha;
+        var peerBranchService = new GitBranchService(peerPath);
+        await peerBranchService.PushCurrentBranchAsync();
+        using (var peer = new Repository(peerPath)) Commands.Checkout(peer, peer.CreateBranch("unrelated"));
+        await peerBranchService.PushCurrentBranchAsync();
+
+        var service = new GitBaseUpdateService(path);
+        string error = string.Empty;
+        try { await service.RefreshBaseAsync(baseName); }
+        catch (InvalidOperationException ex) { error = ex.Message; }
+        using (var repository = new Repository(path))
+        {
+            Check(error.Contains("チェックアウト中") && repository.Head.Tip.Sha == initialSha, "チェックアウト中のローカルベースは更新しない");
+            Commands.Checkout(repository, repository.CreateBranch("feature"));
+            featureSha = CommitFile(repository, "feature.txt", "feature\n", "feature").Sha;
+            File.WriteAllText(Path.Combine(path, "shared.txt"), "staged\n");
+            Commands.Stage(repository, "shared.txt");
+            File.WriteAllText(Path.Combine(path, "shared.txt"), "working\n");
+            File.WriteAllText(Path.Combine(path, "untracked.txt"), "untracked\n");
+        }
+        new GitSettingsManager().SaveSettings(new GitSettings
+        {
+            RepositoryNameMappings = new() { new RepositoryNameMapping { Path = path, BaseBranch = baseName } }
+        });
+        using var view = new GitDiffRepositoryView(path, 1200);
+        var window = new Window { Content = view, Width = 760, Height = 640 };
+        try
+        {
+            window.Show();
+            var vm = view.ViewModel;
+            var button = (Button)view.FindName("RefreshBaseButton");
+            await WaitForAsync(() => button.IsEnabled);
+            vm.SelectedModeIndex = (int)GitDiffMode.BaseBranch;
+            await WaitForAsync(() => !vm.IsBusy && vm.Files.Any(file => file.SourceRevision == initialSha));
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitForAsync(() => !vm.IsBusy);
+            Check(vm.OperationStatus.Contains("最新化しました") && vm.Files.Any(file => file.Path == "remote.txt" && file.SourceRevision == remoteSha),
+                $"ボタンからベースを最新化して表示中の差分を再取得。{vm.OperationStatus}");
+        }
+        finally { window.Close(); }
+
+        using (var repository = new Repository(path))
+        {
+            Check(repository.Branches[baseName].Tip.Sha == remoteSha && repository.Branches[$"origin/{baseName}"].Tip.Sha == initialSha &&
+                  repository.Branches["origin/unrelated"] == null, "指定したローカルベースの参照だけを更新");
+            Check(repository.Head.FriendlyName == "feature" && repository.Head.Tip.Sha == featureSha &&
+                  ((Blob)repository.Lookup(repository.Index["shared.txt"].Id)).GetContentText() == "staged\n" &&
+                  File.ReadAllText(Path.Combine(path, "shared.txt")) == "working\n" && File.ReadAllText(Path.Combine(path, "untracked.txt")) == "untracked\n" &&
+                  !File.Exists(Path.Combine(path, "remote.txt")) && !repository.Stashes.Any(), "現ブランチ、インデックス、作業ツリー、スタッシュを維持");
+            var baseRef = repository.Refs[$"refs/heads/{baseName}"];
+            repository.Refs.UpdateTarget(baseRef, repository.Head.Tip.Id);
+        }
+
+        await service.RefreshBaseAsync($"origin/{baseName}");
+        error = string.Empty;
+        try { await service.RefreshBaseAsync(baseName); }
+        catch (InvalidOperationException ex) { error = ex.Message; }
+        using (var repository = new Repository(path))
+            Check(repository.Branches[$"origin/{baseName}"].Tip.Sha == remoteSha && !string.IsNullOrEmpty(error) &&
+                  repository.Branches[baseName].Tip.Sha == featureSha && repository.Head.Tip.Sha == featureSha,
+                "リモート追跡ベースも更新でき、ローカルベースが分岐していれば強制更新しない");
     }
 }

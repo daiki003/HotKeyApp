@@ -27,6 +27,12 @@ internal static partial class Program
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
 
+    [DllImport("user32.dll")]
+    private static extern bool GetKeyboardState(byte[] keys);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetKeyboardState(byte[] keys);
+
     [STAThread]
     private static int Main(string[] args)
     {
@@ -66,6 +72,7 @@ internal static partial class Program
                 TestSyntaxContext(workspace);
                 TestBranchInfo(workspace);
                 await TestBranchOperationsAsync(workspace);
+                TestCommitDialogShortcut();
                 await TestDiffFeaturesAsync(workspace);
                 await TestRepositoryTabsAsync(workspace);
                 if (args.Contains("--skip-activation"))
@@ -95,6 +102,47 @@ internal static partial class Program
             }
         };
         return app.Run();
+    }
+
+    private static void TestCommitDialogShortcut()
+    {
+        var dialog = new CommitMessageDialog();
+        Exception failure = null;
+        _ = Application.Current.Dispatcher.BeginInvoke(() =>
+        {
+            try
+            {
+                var messageBox = (TextBox)dialog.FindName("MessageBox");
+                var originalKeys = new byte[256];
+                Check(GetKeyboardState(originalKeys), "コミット画面のキー状態を取得");
+                try
+                {
+                    Check(SetKeyboardState(new byte[256]), "修飾キーなしの状態を設定");
+                    Check(!RaiseCommitEnter() && messageBox.AcceptsReturn && dialog.IsVisible, "Enter は複数行入力に使う");
+                    var controlKeys = new byte[256];
+                    controlKeys[0x11] = controlKeys[0xA2] = 0x80;
+                    Check(SetKeyboardState(controlKeys), "Ctrl キーの状態を設定");
+                    Check(RaiseCommitEnter() && dialog.IsVisible && ((TextBlock)dialog.FindName("ErrorText")).Text.Length > 0,
+                        "Ctrl+Enter でも空メッセージは確定しない");
+                    messageBox.Text = "件名\n\n本文";
+                    Check(RaiseCommitEnter(), "Ctrl+Enter を確定ショートカットとして処理");
+                }
+                finally { SetKeyboardState(originalKeys); }
+
+                bool RaiseCommitEnter()
+                {
+                    var args = new KeyEventArgs(Keyboard.PrimaryDevice, PresentationSource.FromVisual(dialog), 0, Key.Enter)
+                    { RoutedEvent = Keyboard.PreviewKeyDownEvent };
+                    messageBox.RaiseEvent(args);
+                    return args.Handled;
+                }
+            }
+            catch (Exception ex) { failure = ex; }
+            finally { if (dialog.IsVisible) dialog.Close(); }
+        }, System.Windows.Threading.DispatcherPriority.Input);
+        bool? result = dialog.ShowDialog();
+        if (failure != null) throw new InvalidOperationException("コミットダイアログのショートカット検証に失敗しました。", failure);
+        Check(result == true && dialog.Message == "件名\n\n本文", "Ctrl+Enter で複数行のコミットメッセージを確定");
     }
 
     private static void TestIntralineHighlighting()
@@ -256,8 +304,8 @@ internal static partial class Program
                 new RepositoryNameMapping { Path = secondPath, BaseBranch = "main" }
             }
         });
-        GitDiffWindow.FocusExisting();
-        Check(!Application.Current.Windows.OfType<GitDiffWindow>().Any(), "未表示時のフォーカスで新規作成しない");
+        GitDiffWindow.FocusOrRestore();
+        Check(!Application.Current.Windows.OfType<GitDiffWindow>().Any(), "保存済みタブがなければ新規作成しない");
 
         GitDiffWindow.ShowForRepository(firstPath);
         var window = Application.Current.Windows.OfType<GitDiffWindow>().Single();
@@ -319,7 +367,7 @@ internal static partial class Program
         });
         Check(window.IsVisible, "Escで閉じない");
         window.WindowState = WindowState.Minimized;
-        GitDiffWindow.FocusExisting();
+        GitDiffWindow.FocusOrRestore();
         Check(window.WindowState == WindowState.Normal && ReferenceEquals(tabs.SelectedItem, secondTab), "フォーカスで復元し選択タブを保持");
         window.UpdateLayout();
         SavePreview(window, "repository-tabs.png");
@@ -339,7 +387,38 @@ internal static partial class Program
         GitDiffWindow.ShowForRepository(firstPath);
         var reopened = Application.Current.Windows.OfType<GitDiffWindow>().Single();
         Check(!ReferenceEquals(reopened, window), "閉じた後の新規表示");
+        GitDiffWindow.ShowForRepository(secondPath);
+        var reopenedTabs = (TabControl)reopened.FindName("RepositoryTabs");
+        var activeView = (GitDiffRepositoryView)((TabItem)reopenedTabs.SelectedItem).Content;
+        ((Button)activeView.FindName("IncreaseDiffFontButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        DropTab((TabItem)reopenedTabs.Items[1], (TabItem)reopenedTabs.Items[0], after: false);
+        string sessionPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "git_diff_session.json");
+        using (var saved = System.Text.Json.JsonDocument.Parse(File.ReadAllText(sessionPath)))
+        {
+            var state = saved.RootElement;
+            Check(state.GetProperty("FontSize").GetInt32() == 13 &&
+                  state.GetProperty("SelectedRepository").GetString() == secondPath &&
+                  state.GetProperty("Repositories").EnumerateArray().Select(path => path.GetString()).SequenceEqual(new[] { secondPath, firstPath }),
+                "ウィンドウを閉じる前に文字サイズ、タブの順番、選択をファイルに保存");
+        }
         reopened.Close();
+        GitDiffWindow.FocusOrRestore();
+        var restored = Application.Current.Windows.OfType<GitDiffWindow>().Single();
+        var restoredTabs = (TabControl)restored.FindName("RepositoryTabs");
+        var restoredViews = restoredTabs.Items.Cast<TabItem>().Select(tab => (GitDiffRepositoryView)tab.Content).ToArray();
+        Check(restoredTabs.SelectedIndex == 0 && restoredViews.Select(view => view.RepositoryPath).SequenceEqual(new[] { secondPath, firstPath }) &&
+              restoredViews.All(view => ((TextBlock)view.FindName("DiffFontSizeText")).Text == "13"), "保存したタブと文字サイズを復元");
+        var toggle = (Button)restoredViews[0].FindName("DiffLayoutButton");
+        toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        Check(new[] { "BeforeDiffLines", "DiffLines" }.All(name =>
+                FindVisuals<TextBox>((GitDiffTextView)restoredViews[0].FindName(name)).Single().FontSize == 13),
+            "復元した文字サイズを左右両方に適用");
+        GitDiffWindow.ShowForRepository(firstPath);
+        Check(restoredTabs.Items.Count == 2 && restoredTabs.SelectedIndex == 1, "指定したリポジトリの既存タブを選択");
+        ClickClose((TabItem)restoredTabs.Items[0]);
+        ClickClose((TabItem)restoredTabs.Items[0]);
+        GitDiffWindow.FocusOrRestore();
+        Check(!Application.Current.Windows.OfType<GitDiffWindow>().Any(), "明示的に閉じたタブは復元しない");
     }
 
     private static async Task TestRefreshOnActivationAsync(string workspace)
@@ -598,6 +677,9 @@ internal static partial class Program
         Check(decrease.IsKeyboardFocused, "左キーで文字縮小ボタンへ移動");
         PressArrow(window, decrease, Key.Right);
         Check(increase.IsKeyboardFocused, "右キーで文字拡大ボタンへ移動");
+        var toggle = (Button)view.FindName("DiffLayoutButton");
+        PressArrow(window, increase, Key.Right);
+        Check(toggle.IsKeyboardFocused, "文字拡大ボタンの右キーで左右比較ボタンへ移動");
         for (int i = 0; i < 40; i++) increase.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Check(text.FontSize == 32 && size.Text == "32" && text.Margin.Left > 120, "文字サイズの上限と行番号欄の拡張");
         for (int i = 0; i < 40; i++) decrease.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -866,6 +948,9 @@ internal static partial class Program
         PressArrow(window, rename, Key.Right);
         Check(copy.IsKeyboardFocused, "右キーで隣のコピーボタンへ移動");
         PressArrow(window, copy, Key.Down);
+        var refreshBase = (Button)view.FindName("RefreshBaseButton");
+        Check(refreshBase.IsKeyboardFocused, "ブランチのコピーボタンから下キーでベース最新化へ移動");
+        PressArrow(window, refreshBase, Key.Down);
         var files = (ListBox)view.FindName("FileList");
         Check(files.IsKeyboardFocusWithin, "下段ヘッダーボタンから下キーでファイル一覧へ移動");
         var item = (ListBoxItem)files.ItemContainerGenerator.ContainerFromItem(files.SelectedItem);
@@ -883,7 +968,7 @@ internal static partial class Program
         PressArrow(window, (UIElement)Keyboard.FocusedElement, Key.Up);
         Check(stageAll.IsKeyboardFocused, "先頭ファイルから上キーで見出しのすべてステージへ移動");
         PressArrow(window, stageAll, Key.Up);
-        Check(copy.IsKeyboardFocused, "先頭ファイルから上キーでヘッダーへ移動");
+        Check(refreshBase.IsKeyboardFocused, "先頭ファイルの見出しから上キーでベース最新化へ移動");
         window.UpdateLayout();
         Check(ReferenceEquals(branch.Parent, copy.Parent), "ブランチ名の行にリネームとコピーボタンを配置");
         branch.ClearValue(FrameworkElement.WidthProperty);

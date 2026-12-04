@@ -9,6 +9,41 @@ namespace HotKeyCommandApp.Services
         private readonly string _repositoryPath;
         public GitBaseUpdateService(string repositoryPath) => _repositoryPath = repositoryPath;
 
+        public async Task RefreshBaseAsync(string baseBranch)
+        {
+            string remoteName, source, destination;
+            using (var repository = new Repository(_repositoryPath))
+            {
+                var branch = GitDiffService.ResolveBaseBranch(repository, baseBranch);
+                if (repository.Refs[branch.CanonicalName] is SymbolicReference alias)
+                {
+                    var target = repository.Branches[alias.ResolveToDirectReference()?.CanonicalName ?? string.Empty];
+                    if (target == null || target.IsRemote != branch.IsRemote)
+                        throw new InvalidOperationException("ベースブランチの参照先を特定できません。");
+                    branch = target;
+                }
+                if (branch.CanonicalName == repository.Head.CanonicalName)
+                    throw new InvalidOperationException("チェックアウト中のベースを更新するには、別のブランチへ切り替えてください。");
+
+                destination = branch.CanonicalName;
+                remoteName = branch.RemoteName;
+                var remote = string.IsNullOrWhiteSpace(remoteName) ? null : repository.Network.Remotes[remoteName];
+                if (remote == null)
+                    throw new InvalidOperationException("ベースブランチの追跡先リモートを設定してください。");
+
+                source = branch.IsRemote
+                    ? remote.FetchRefSpecs.FirstOrDefault(spec => !string.IsNullOrEmpty(spec.Destination) &&
+                        spec.DestinationMatches(destination))?.ReverseTransform(destination)
+                    : branch.UpstreamBranchCanonicalName;
+                if (string.IsNullOrWhiteSpace(source))
+                    throw new InvalidOperationException("ベースブランチのリモート側の参照を特定できません。");
+            }
+
+            // 更新先をベースの参照だけに限定する。ローカルブランチは Git が早送りとチェックアウト状態を確認する。
+            await RequiredAsync("fetch", "--refmap=", "--no-tags", "--no-prune", "--no-prune-tags", "--no-recurse-submodules",
+                "--no-write-fetch-head", "--", remoteName, $"{source}:{destination}");
+        }
+
         public async Task UpdateAsync(string baseBranch)
         {
             string headName, headSha, mergeRef, remote;

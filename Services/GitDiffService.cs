@@ -36,6 +36,7 @@ namespace HotKeyCommandApp.Services
 
         public IReadOnlyList<GitDiffFile> ReadComparisonFiles(GitDiffMode mode, string revision, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
             if (mode == GitDiffMode.Uncommitted) return ReadFiles(token);
             using var repository = new Repository(_repositoryPath);
             Tree source, target = null;
@@ -72,20 +73,34 @@ namespace HotKeyCommandApp.Services
             }
             if (target == null)
             {
-                foreach (var file in ReadFiles(token).Where(file => !file.IsStaged && file.Change == "追加"))
+                // ベース比較に不足する未追跡ファイルだけを補い、HEAD とインデックスの比較を省く。
+                token.ThrowIfCancellationRequested();
+                var status = repository.RetrieveStatus(new StatusOptions
                 {
-                    if (source[file.Path]?.Target is Blob original)
+                    Show = StatusShowOption.WorkDirOnly, IncludeUntracked = true, RecurseUntrackedDirs = true,
+                    DetectRenamesInWorkDir = true
+                });
+                var knownPaths = files.Select(file => file.Path).ToHashSet(StringComparer.Ordinal);
+                var recreatedPaths = new HashSet<string>(StringComparer.Ordinal);
+                var extraFiles = new List<GitDiffFile>();
+                foreach (var entry in status)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (GetChange(entry.State, false) != "追加") continue;
+                    string path = entry.FilePath;
+                    var file = new GitDiffFile(path, null, false, "追加", SourceRevision: sourceId, ComparisonLabel: label);
+                    if (source[path]?.Target is Blob original)
                     {
                         // インデックスから消えたパスも、作業ツリーに再作成されていればベースの内容と比較する。
-                        var content = ReadRecreatedFileDiff(original, file.Path, token, false);
-                        files.RemoveAll(existing => existing.Path == file.Path);
+                        var content = ReadRecreatedFileDiff(original, path, token, false);
+                        recreatedPaths.Add(path);
                         if (content.RawPatch.Length > 0)
-                            files.Add(file with { Change = "変更", SourceRevision = sourceId, ComparisonLabel = label });
-                        continue;
+                            extraFiles.Add(file with { Change = "変更" });
                     }
-                    if (!files.Any(existing => existing.Path == file.Path))
-                        files.Add(file with { SourceRevision = sourceId, ComparisonLabel = label });
+                    else if (knownPaths.Add(path)) extraFiles.Add(file);
                 }
+                if (recreatedPaths.Count > 0) files.RemoveAll(file => recreatedPaths.Contains(file.Path));
+                files.AddRange(extraFiles);
             }
             return files.OrderBy(file => file.Path, StringComparer.OrdinalIgnoreCase).ToArray();
         }

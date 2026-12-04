@@ -24,7 +24,10 @@ namespace HotKeyCommandApp.Views.Controls
         private bool _activationRefreshRunning;
         private bool _disposed;
         private int _inputVersion;
-        private int _diffFontSize = 12;
+        internal const int DefaultDiffFontSize = 12;
+        private int _diffFontSize = DefaultDiffFontSize;
+        private bool _showSplitDiff;
+        private GitDiffTextView _selectionPane;
         private Point _fileDragStart;
         private GitDiffFile _draggedFile;
         private const string FileDragFormat = "HotKeyCommandApp.GitDiffFile";
@@ -36,12 +39,26 @@ namespace HotKeyCommandApp.Views.Controls
             InitializeComponent();
             _viewModel = new GitDiffViewModel(RepositoryPath, movementSpeed);
             DataContext = _viewModel;
-            DiffLines.LineOpenRequested += line => _ = OpenFileAsync(_viewModel.SelectedFile, line);
-            _viewModel.SearchMatchRequested += result => DiffLines.SelectSearchMatch(result);
+            _selectionPane = DiffLines;
+            foreach (var pane in new[] { DiffLines, BeforeDiffLines })
+            {
+                pane.LineOpenRequested += line => _ = OpenFileAsync(_viewModel.SelectedFile, line);
+                pane.GotKeyboardFocus += (_, _) => _selectionPane = pane;
+            }
+            _viewModel.SearchMatchRequested += result =>
+            {
+                _selectionPane = PaneForLine(result.Line);
+                _selectionPane.SelectSearchMatch(result);
+                DiffSearchResults.ScrollIntoView(result);
+            };
             _viewModel.PropertyChanged += (_, args) =>
             {
-                if (args.PropertyName == nameof(GitDiffViewModel.Lines)) DiffLines.SetLines(_viewModel.Lines, _viewModel.SelectedFile, RepositoryPath);
-                if (args.PropertyName == nameof(GitDiffViewModel.SelectedSearchResult) && _viewModel.SelectedSearchResult == null) DiffLines.ClearSearchMatch();
+                if (args.PropertyName == nameof(GitDiffViewModel.Lines)) ShowDiffLines();
+                if (args.PropertyName == nameof(GitDiffViewModel.SelectedSearchResult))
+                {
+                    DiffLines.SetSearchHighlight(null);
+                    BeforeDiffLines.SetSearchHighlight(null);
+                }
                 if (args.PropertyName == nameof(GitDiffViewModel.IsBusy) && !_viewModel.IsBusy) ProcessActivationRefresh();
             };
             Loaded += async (_, _) =>
@@ -54,8 +71,36 @@ namespace HotKeyCommandApp.Views.Controls
 
         public string RepositoryPath { get; }
         public GitDiffViewModel ViewModel => _viewModel;
-        public bool IsDiffTextFocused => DiffLines.IsKeyboardFocusWithin || SelectedFilePathBox.IsKeyboardFocusWithin;
+        public bool IsDiffTextFocused => DiffLines.IsKeyboardFocusWithin || BeforeDiffLines.IsKeyboardFocusWithin || SelectedFilePathBox.IsKeyboardFocusWithin;
         public bool IsModalDialogOpen => _isModalDialogOpen;
+        internal event Action<int> DiffFontSizeChanged;
+
+        private GitDiffTextView PaneForLine(GitDiffLine line) =>
+            _showSplitDiff && line.Kind == GitDiffLineKind.Deleted ? BeforeDiffLines : DiffLines;
+
+        private void ShowDiffLines()
+        {
+            if (_showSplitDiff) DiffLines.SetSplitLines(_viewModel.Lines, _viewModel.SelectedFile, RepositoryPath, BeforeDiffLines);
+            else DiffLines.SetLines(_viewModel.Lines, _viewModel.SelectedFile, RepositoryPath);
+        }
+
+        private void DiffLayoutButton_Click(object sender, RoutedEventArgs e)
+        {
+            int anchor = _selectionPane.FirstVisibleSourceLine;
+            if (anchor < 0 && _showSplitDiff)
+                anchor = (_selectionPane == DiffLines ? BeforeDiffLines : DiffLines).FirstVisibleSourceLine;
+            _showSplitDiff = !_showSplitDiff;
+            DiffLayoutButton.Content = _showSplitDiff ? "統合表示" : "左右比較";
+            BeforeDiffColumn.Width = _showSplitDiff ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
+            DiffSideHeaders.Visibility = BeforeDiffLines.Visibility = DiffSideDivider.Visibility = _showSplitDiff ? Visibility.Visible : Visibility.Collapsed;
+            _selectionPane = DiffLines;
+            ShowDiffLines();
+            UpdateLayout();
+            if (anchor >= 0 && anchor < _viewModel.Lines.Count) PaneForLine(_viewModel.Lines[anchor]).ScrollToSourceLine(anchor);
+            if (_viewModel.SelectedSearchResult is { } result && result.File == _viewModel.SelectedFile &&
+                result.LineIndex < _viewModel.Lines.Count && _viewModel.Lines[result.LineIndex] == result.Line)
+                PaneForLine(result.Line).SetSearchHighlight(result);
+        }
 
         private void SidebarPanel_SizeChanged(object sender, SizeChangedEventArgs e)
         {
@@ -189,7 +234,7 @@ namespace HotKeyCommandApp.Views.Controls
             }
         }
 
-        private Button[] HeaderButtons => new[] { PushButton, PullButton, RefreshButton, RenameBranchButton, CopyCurrentBranchButton }
+        private Button[] HeaderButtons => new[] { PushButton, PullButton, RefreshButton, RenameBranchButton, CopyCurrentBranchButton, RefreshBaseButton }
             .Where(button => button.IsVisible && button.IsEnabled).ToArray();
 
         private Button[] FileActionButtons => new[] { CommitStagedButton, StashPreparedButton }
@@ -236,6 +281,14 @@ namespace HotKeyCommandApp.Views.Controls
             if (_viewModel.CanUpdateFromBase) await _viewModel.UpdateFromBaseAsync();
         }
 
+        private async void RefreshBaseButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (!_viewModel.CanRefreshBase) return;
+            int inputVersion = _inputVersion;
+            await _viewModel.RefreshBaseAsync();
+            if (CanRestoreFocus(inputVersion)) FocusHeaderButton(RefreshBaseButton);
+        }
+
         private void ShowCommitButton_Click(object sender, RoutedEventArgs e) => _viewModel.ShowCommit(CommitRevisionBox.Text);
         private void CommitRevisionBox_KeyDown(object sender, KeyEventArgs e)
         {
@@ -243,15 +296,12 @@ namespace HotKeyCommandApp.Views.Controls
             _viewModel.ShowCommit(CommitRevisionBox.Text);
             e.Handled = true;
         }
-        private async void SearchButton_Click(object sender, RoutedEventArgs e) => await _viewModel.SearchAsync();
-        private async void DiffSearchBox_KeyDown(object sender, KeyEventArgs e)
+        private async void DiffSearchBox_TextChanged(object sender, TextChangedEventArgs e)
         {
-            if (e.Key != Key.Enter) return;
-            e.Handled = true;
-            await _viewModel.SearchAsync();
+            if (_viewModel == null || DiffSearchBox.Text == _viewModel.SearchText) return;
+            _viewModel.SearchText = DiffSearchBox.Text;
+            await _viewModel.SearchAsync(fromTyping: true);
         }
-        private void NextSearchButton_Click(object sender, RoutedEventArgs e) => _viewModel.NextSearchResult(1);
-        private void PreviousSearchButton_Click(object sender, RoutedEventArgs e) => _viewModel.NextSearchResult(-1);
 
         private void FileList_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
@@ -296,7 +346,7 @@ namespace HotKeyCommandApp.Views.Controls
         private async void StageLinesButton_Click(object sender, RoutedEventArgs e)
         {
             if (!_viewModel.CanStageLines) return;
-            await _viewModel.StageLinesAsync(DiffLines.GetSelectedLineIndices());
+            await _viewModel.StageLinesAsync(_selectionPane.GetSelectedLineIndices());
         }
 
         private void DecreaseDiffFontButton_Click(object sender, RoutedEventArgs e) => ChangeDiffFontSize(-1);
@@ -305,11 +355,18 @@ namespace HotKeyCommandApp.Views.Controls
 
         private void ChangeDiffFontSize(int change)
         {
-            int size = Math.Clamp(_diffFontSize + change, 8, 32);
-            if (size == _diffFontSize) return;
+            if (SetDiffFontSize(_diffFontSize + change)) DiffFontSizeChanged?.Invoke(_diffFontSize);
+        }
+
+        internal bool SetDiffFontSize(int size)
+        {
+            size = Math.Clamp(size, 8, 32);
+            if (size == _diffFontSize) return false;
             _diffFontSize = size;
             DiffFontSizeText.Text = size.ToString();
             DiffLines.SetFontSize(size);
+            BeforeDiffLines.SetFontSize(size);
+            return true;
         }
 
         private async void SectionActionButton_Click(object sender, RoutedEventArgs e)
@@ -362,7 +419,7 @@ namespace HotKeyCommandApp.Views.Controls
         private async void DiscardLinesButton_Click(object sender, RoutedEventArgs e)
         {
             if (!_viewModel.CanStageLines) return;
-            var indices = DiffLines.GetSelectedLineIndices();
+            var indices = _selectionPane.GetSelectedLineIndices();
             if (!indices.Any(index => index >= 0 && index < _viewModel.Lines.Count &&
                 _viewModel.Lines[index].Kind is GitDiffLineKind.Added or GitDiffLineKind.Deleted))
             {
@@ -416,7 +473,7 @@ namespace HotKeyCommandApp.Views.Controls
             e.Handled = true;
         }
 
-        private void View_PreviewKeyDown(object sender, KeyEventArgs e)
+        private async void View_PreviewKeyDown(object sender, KeyEventArgs e)
         {
             _inputVersion++;
             if (e.Key == Key.F && (Keyboard.Modifiers == ModifierKeys.Control || Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift)))
@@ -429,8 +486,8 @@ namespace HotKeyCommandApp.Views.Controls
             }
             if (e.Key == Key.F3)
             {
-                _viewModel.NextSearchResult(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? -1 : 1);
                 e.Handled = true;
+                await _viewModel.NextSearchResultAsync(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? -1 : 1);
                 return;
             }
             if (FileList.IsKeyboardFocusWithin && Keyboard.Modifiers == ModifierKeys.Shift && e.Key is Key.Up or Key.Down)
@@ -442,10 +499,13 @@ namespace HotKeyCommandApp.Views.Controls
             }
             if (Keyboard.Modifiers == ModifierKeys.None && e.Key is Key.Up or Key.Down or Key.Left or Key.Right)
             {
-                if (e.Key is Key.Left or Key.Right && (DecreaseDiffFontButton.IsKeyboardFocused || IncreaseDiffFontButton.IsKeyboardFocused))
+                if (e.Key is Key.Left or Key.Right && Keyboard.FocusedElement is Button diffToolbarButton &&
+                    (diffToolbarButton == DecreaseDiffFontButton || diffToolbarButton == IncreaseDiffFontButton || diffToolbarButton == DiffLayoutButton))
                 {
-                    if (e.Key == Key.Left) DecreaseDiffFontButton.Focus();
-                    else IncreaseDiffFontButton.Focus();
+                    var target = e.Key == Key.Left
+                        ? (diffToolbarButton == DiffLayoutButton ? IncreaseDiffFontButton : DecreaseDiffFontButton)
+                        : (diffToolbarButton == DecreaseDiffFontButton ? IncreaseDiffFontButton : DiffLayoutButton);
+                    target.Focus();
                     e.Handled = true;
                     return;
                 }

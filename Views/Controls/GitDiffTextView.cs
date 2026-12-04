@@ -26,6 +26,9 @@ namespace HotKeyCommandApp.Views.Controls
         private CancellationTokenSource _highlightCts;
         private string _fileKey;
         private HwndSource _source;
+        private GitDiffTextView _scrollPeer;
+        private (int Start, int Length)? _searchSelection;
+        private enum DiffSide { Unified, Before, After }
         public event EventHandler SelectionChanged;
         public event Action<int> LineOpenRequested;
 
@@ -53,7 +56,7 @@ namespace HotKeyCommandApp.Views.Controls
             Children.Add(_background);
             Children.Add(_textBox);
             Children.Add(_lineLinks);
-            _textBox.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, _) => RequestRowsUpdate()));
+            _textBox.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(OnScrollChanged));
             _textBox.SizeChanged += (_, _) => RequestRowsUpdate();
             _textBox.Loaded += (_, _) => RequestRowsUpdate();
             _textBox.IsVisibleChanged += (_, _) => RequestRowsUpdate();
@@ -70,20 +73,88 @@ namespace HotKeyCommandApp.Views.Controls
 
         public void SetLines(IReadOnlyList<GitDiffLine> lines, GitDiffFile file = null, string repositoryPath = null)
         {
-            bool preservePosition = file != null && file.Key == _fileKey;
+            if (_scrollPeer is { } before)
+            {
+                _scrollPeer = null;
+                before._scrollPeer = null;
+                before.SetRows(Array.Empty<GitDiffLine>(), null, null, DiffSide.Before);
+            }
+            SetRows(lines, file, repositoryPath, DiffSide.Unified);
+            StartHighlighting(lines, file, repositoryPath);
+        }
+
+        public void SetSplitLines(IReadOnlyList<GitDiffLine> lines, GitDiffFile file, string repositoryPath, GitDiffTextView before)
+        {
+            var left = new List<int>();
+            var right = new List<int>();
+            for (int i = 0; i < lines.Count;)
+            {
+                if (lines[i].Kind is not (GitDiffLineKind.Deleted or GitDiffLineKind.Added))
+                {
+                    left.Add(i);
+                    right.Add(i++);
+                    continue;
+                }
+
+                // 連続する変更行を左右に振り分け、行数の差だけ空行で補う。
+                int beforeNotice = -1, afterNotice = -1;
+                while (i < lines.Count)
+                {
+                    var kind = lines[i].Kind;
+                    if (kind is not (GitDiffLineKind.Deleted or GitDiffLineKind.Added)) break;
+                    (kind == GitDiffLineKind.Deleted ? left : right).Add(i);
+                    i++;
+                    if (i < lines.Count && lines[i].Kind == GitDiffLineKind.Notice && lines[i].Text.StartsWith("\\ ", StringComparison.Ordinal))
+                    {
+                        if (kind == GitDiffLineKind.Deleted) beforeNotice = i;
+                        else afterNotice = i;
+                        i++;
+                    }
+                }
+                while (left.Count < right.Count) left.Add(-1);
+                while (right.Count < left.Count) right.Add(-1);
+                if (beforeNotice >= 0 || afterNotice >= 0)
+                {
+                    left.Add(beforeNotice);
+                    right.Add(afterNotice);
+                }
+            }
+
+            before.SetRows(lines, file, repositoryPath, DiffSide.Before, left.ToArray());
+            SetRows(lines, file, repositoryPath, DiffSide.After, right.ToArray());
+            before._scrollPeer = this;
+            _scrollPeer = before;
+            StartHighlighting(lines, file, repositoryPath, before);
+        }
+
+        private void SetRows(IReadOnlyList<GitDiffLine> lines, GitDiffFile file, string repositoryPath, DiffSide side, int[] rowIndices = null)
+        {
+            bool preservePosition = file != null && file.Key == _fileKey && side == _background.Side;
             int selectionStart = _textBox.SelectionStart, selectionLength = _textBox.SelectionLength;
             double verticalOffset = _textBox.VerticalOffset, horizontalOffset = _textBox.HorizontalOffset;
             _fileKey = file?.Key;
             _canOpenLines = file != null && repositoryPath != null && System.IO.File.Exists(System.IO.Path.Combine(repositoryPath, file.Path));
-            CancelHighlighting();
             _background.Lines = lines;
+            _background.Side = side;
+            _background.RowIndices = rowIndices;
             _background.Syntax = Array.Empty<IReadOnlyList<GitDiffSyntaxSpan>>();
             _background.Changes = Array.Empty<IReadOnlyList<GitDiffChangeSpan>>();
             _background.SearchMatch = null;
+            _searchSelection = null;
             _background.ClearRows();
             ClearLineLinks();
             UpdateGutterWidth();
-            _textBox.Text = string.Join("\r\n", lines.Select(line => line.Text));
+            // 両ペインの表示領域を揃えるため、左右比較では横スクロールバーの高さを固定する。
+            _textBox.HorizontalScrollBarVisibility = side == DiffSide.Unified ? ScrollBarVisibility.Auto : ScrollBarVisibility.Visible;
+            _textBox.VerticalScrollBarVisibility = side switch
+            {
+                DiffSide.Before => ScrollBarVisibility.Hidden,
+                DiffSide.After => ScrollBarVisibility.Visible,
+                _ => ScrollBarVisibility.Auto
+            };
+            _textBox.Text = rowIndices == null
+                ? string.Join("\r\n", lines.Select(line => line.Text))
+                : string.Join("\r\n", rowIndices.Select(index => index < 0 ? string.Empty : lines[index].Text));
             if (preservePosition)
             {
                 int start = Math.Min(selectionStart, _textBox.Text.Length);
@@ -91,14 +162,21 @@ namespace HotKeyCommandApp.Views.Controls
                 _textBox.ScrollToVerticalOffset(verticalOffset);
                 _textBox.ScrollToHorizontalOffset(horizontalOffset);
             }
-            else _textBox.ScrollToHome();
-            RequestRowsUpdate();
-            if (lines.Count > 0 && file != null)
+            else
             {
-                _highlightCts = new CancellationTokenSource();
-                _ = HighlightChangesAsync(lines, _highlightCts.Token);
-                _ = HighlightAsync(lines, file, repositoryPath, _highlightCts.Token);
+                _textBox.Select(0, 0);
+                _textBox.ScrollToHome();
             }
+            RequestRowsUpdate();
+        }
+
+        private void StartHighlighting(IReadOnlyList<GitDiffLine> lines, GitDiffFile file, string repositoryPath, GitDiffTextView before = null)
+        {
+            CancelHighlighting();
+            if (lines.Count == 0 || file == null) return;
+            _highlightCts = new CancellationTokenSource();
+            _ = HighlightChangesAsync(lines, before, _highlightCts.Token);
+            _ = HighlightAsync(lines, file, repositoryPath, before, _highlightCts.Token);
         }
 
         public void CancelHighlighting()
@@ -108,7 +186,7 @@ namespace HotKeyCommandApp.Views.Controls
             _highlightCts = null;
         }
 
-        private async Task HighlightAsync(IReadOnlyList<GitDiffLine> lines, GitDiffFile file, string repositoryPath, CancellationToken token)
+        private async Task HighlightAsync(IReadOnlyList<GitDiffLine> lines, GitDiffFile file, string repositoryPath, GitDiffTextView before, CancellationToken token)
         {
             try
             {
@@ -116,12 +194,17 @@ namespace HotKeyCommandApp.Views.Controls
                 if (token.IsCancellationRequested) return;
                 _background.Syntax = syntax;
                 _background.InvalidateVisual();
+                if (before != null)
+                {
+                    before._background.Syntax = syntax;
+                    before._background.InvalidateVisual();
+                }
             }
             catch (OperationCanceledException) { }
             catch (Exception) { }
         }
 
-        private async Task HighlightChangesAsync(IReadOnlyList<GitDiffLine> lines, CancellationToken token)
+        private async Task HighlightChangesAsync(IReadOnlyList<GitDiffLine> lines, GitDiffTextView before, CancellationToken token)
         {
             try
             {
@@ -129,8 +212,20 @@ namespace HotKeyCommandApp.Views.Controls
                 if (token.IsCancellationRequested) return;
                 _background.Changes = changes;
                 _background.InvalidateVisual();
+                if (before != null)
+                {
+                    before._background.Changes = changes;
+                    before._background.InvalidateVisual();
+                }
             }
             catch (OperationCanceledException) { }
+        }
+
+        private void OnScrollChanged(object sender, ScrollChangedEventArgs e)
+        {
+            RequestRowsUpdate();
+            if (e.VerticalChange != 0 && _scrollPeer is { IsVisible: true } peer && peer._textBox.VerticalOffset != e.VerticalOffset)
+                peer._textBox.ScrollToVerticalOffset(e.VerticalOffset);
         }
 
         private void OnPreviewMouseWheel(object sender, MouseWheelEventArgs e)
@@ -185,11 +280,12 @@ namespace HotKeyCommandApp.Views.Controls
         {
             int digits = Math.Max(3, _background.Lines.Select(line => Math.Max(line.OldNumber?.Length ?? 0, line.NewNumber?.Length ?? 0))
                 .DefaultIfEmpty(0).Max());
-            double numberWidth = Math.Max(48, Math.Ceiling(_textBox.FontSize * 0.65 * digits) + 9);
-            double markerWidth = Math.Max(24, Math.Ceiling(_textBox.FontSize * 1.4));
+            bool unified = _background.Side == DiffSide.Unified;
+            double numberWidth = Math.Max(unified ? 48 : 34, Math.Ceiling(_textBox.FontSize * 0.65 * digits) + 9);
+            double markerWidth = Math.Max(unified ? 24 : 16, Math.Ceiling(_textBox.FontSize * 1.4));
             _background.NumberColumnWidth = numberWidth;
             _background.MarkerColumnWidth = markerWidth;
-            _textBox.Margin = new Thickness(LineLinkColumnWidth + numberWidth * 2 + markerWidth, 0, 0, 0);
+            _textBox.Margin = new Thickness(LineLinkColumnWidth + numberWidth * (unified ? 2 : 1) + markerWidth, 0, 0, 0);
         }
 
         public IReadOnlyList<int> GetSelectedLineIndices()
@@ -199,8 +295,9 @@ namespace HotKeyCommandApp.Views.Controls
             int end = start + Math.Max(0, _textBox.SelectionLength - 1);
             int first = _textBox.GetLineIndexFromCharacterIndex(start);
             int last = _textBox.GetLineIndexFromCharacterIndex(end);
+            last = Math.Min(last, _background.RowCount - 1);
             if (first < 0 || last < first) return Array.Empty<int>();
-            return Enumerable.Range(first, last - first + 1).ToArray();
+            return Enumerable.Range(first, last - first + 1).Select(_background.GetSourceIndex).Where(index => index >= 0).ToArray();
         }
 
         private void RequestRowsUpdate()
@@ -212,16 +309,50 @@ namespace HotKeyCommandApp.Views.Controls
         public void SelectSearchMatch(GitDiffSearchResult result)
         {
             _textBox.UpdateLayout();
-            if (result.LineIndex < 0 || result.LineIndex >= _textBox.LineCount) return;
-            int start = _textBox.GetCharacterIndexFromLineIndex(result.LineIndex);
+            int row = _background.GetRowIndex(result.LineIndex);
+            if (row < 0 || row >= _textBox.LineCount) return;
+            int start = _textBox.GetCharacterIndexFromLineIndex(row);
             if (start < 0 || start + result.Start + result.Length > _textBox.Text.Length) return;
-            _textBox.Select(start + result.Start, result.Length);
-            _textBox.ScrollToLine(result.LineIndex);
-            _background.SearchMatch = result;
-            RequestRowsUpdate();
+            _scrollPeer?.ClearSearchSelection();
+            int matchStart = start + result.Start;
+            _searchSelection = (matchStart, result.Length);
+            _textBox.Select(matchStart, result.Length);
+            _textBox.ScrollToLine(row);
+            SetSearchHighlight(result);
         }
 
-        public void ClearSearchMatch() { _background.SearchMatch = null; _background.InvalidateVisual(); }
+        private void ClearSearchSelection()
+        {
+            if (_searchSelection is { } match && _textBox.SelectionStart == match.Start && _textBox.SelectionLength == match.Length)
+                _textBox.Select(match.Start, 0);
+            _searchSelection = null;
+        }
+
+        public void SetSearchHighlight(GitDiffSearchResult result)
+        {
+            _background.SearchMatch = result;
+            _background.InvalidateVisual();
+        }
+
+        public int FirstVisibleSourceLine
+        {
+            get
+            {
+                int row = _textBox.GetFirstVisibleLineIndex();
+                for (; row >= 0 && row < _background.RowCount; row++)
+                {
+                    int index = _background.GetSourceIndex(row);
+                    if (index >= 0) return index;
+                }
+                return -1;
+            }
+        }
+
+        public void ScrollToSourceLine(int lineIndex)
+        {
+            int row = _background.GetRowIndex(lineIndex);
+            if (row >= 0 && row < _textBox.LineCount) _textBox.ScrollToLine(row);
+        }
 
         private void QueueRowsUpdate()
         {
@@ -314,6 +445,11 @@ namespace HotKeyCommandApp.Views.Controls
             private IReadOnlyList<VisibleRow> _rows = Array.Empty<VisibleRow>();
             public double NumberColumnWidth { get; set; } = 48;
             public double MarkerColumnWidth { get; set; } = 24;
+            public DiffSide Side { get; set; }
+            public int[] RowIndices { get; set; }
+            public int RowCount => RowIndices?.Length ?? Lines.Count;
+            public int GetSourceIndex(int row) => RowIndices == null ? row : RowIndices[row];
+            public int GetRowIndex(int sourceIndex) => sourceIndex < 0 ? -1 : RowIndices == null ? sourceIndex : Array.IndexOf(RowIndices, sourceIndex);
 
             private readonly record struct VisibleRow(GitDiffLine Line, Rect Bounds, int Index);
 
@@ -340,16 +476,18 @@ namespace HotKeyCommandApp.Views.Controls
                 {
                     int lineCount = _textBox.LineCount;
                     int first = _textBox.GetFirstVisibleLineIndex();
-                    int last = Math.Min(_textBox.GetLastVisibleLineIndex(), Math.Min(lineCount, Lines.Count) - 1);
+                    int last = Math.Min(_textBox.GetLastVisibleLineIndex(), Math.Min(lineCount, RowCount) - 1);
                     if (lineCount <= 0 || first < 0 || last < first) return false;
 
                     var rows = new List<VisibleRow>();
                     for (int i = first; i <= last; i++)
                     {
+                        int sourceIndex = GetSourceIndex(i);
+                        if (sourceIndex < 0) continue;
                         int index = _textBox.GetCharacterIndexFromLineIndex(i);
                         if (index < 0) continue;
                         Rect rect = _textBox.GetRectFromCharacterIndex(index);
-                        if (!rect.IsEmpty) rows.Add(new VisibleRow(Lines[i], rect, i));
+                        if (!rect.IsEmpty) rows.Add(new VisibleRow(Lines[sourceIndex], rect, sourceIndex));
                     }
                     _rows = rows;
                     InvalidateVisual();
@@ -381,9 +519,12 @@ namespace HotKeyCommandApp.Views.Controls
                         _ => DefaultBackground
                     };
                     drawingContext.DrawRectangle(background, null, new Rect(0, rect.Top, ActualWidth, rect.Height));
-                    DrawText(drawingContext, line.OldNumber, NumberForeground, typeface, pixelsPerDip, LineLinkColumnWidth + NumberColumnWidth - 9, rect.Top, false);
-                    DrawText(drawingContext, line.NewNumber, NumberForeground, typeface, pixelsPerDip, LineLinkColumnWidth + NumberColumnWidth * 2 - 9, rect.Top, false);
-                    DrawText(drawingContext, line.Marker, MarkerForeground, typeface, pixelsPerDip, LineLinkColumnWidth + NumberColumnWidth * 2 + MarkerColumnWidth / 2, rect.Top, true);
+                    double firstNumberRight = LineLinkColumnWidth + NumberColumnWidth;
+                    if (Side == DiffSide.Unified)
+                        DrawText(drawingContext, line.OldNumber, NumberForeground, typeface, pixelsPerDip, firstNumberRight - 9, rect.Top, false);
+                    double lastNumberRight = Side == DiffSide.Unified ? firstNumberRight + NumberColumnWidth : firstNumberRight;
+                    DrawText(drawingContext, Side == DiffSide.Before ? line.OldNumber : line.NewNumber, NumberForeground, typeface, pixelsPerDip, lastNumberRight - 9, rect.Top, false);
+                    DrawText(drawingContext, line.Marker, MarkerForeground, typeface, pixelsPerDip, lastNumberRight + MarkerColumnWidth / 2, rect.Top, true);
                     if (string.IsNullOrEmpty(line.Text)) continue;
                     var text = new FormattedText(line.Text, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight,
                         typeface, _textBox.FontSize, TextForeground, pixelsPerDip);

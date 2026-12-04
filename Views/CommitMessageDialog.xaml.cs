@@ -32,11 +32,10 @@ namespace HotKeyCommandApp.Views
 
         private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
         {
-            if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
+            if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.Control)
             {
                 e.Handled = true;
-                if (CancelButton.IsKeyboardFocused) DialogResult = false;
-                else CommitButton_Click(sender, e);
+                CommitButton_Click(sender, e);
             }
         }
 

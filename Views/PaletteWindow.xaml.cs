@@ -353,7 +353,7 @@ namespace HotKeyCommandApp.Views
         {
             if (id == HotKeyService.GitDiffFocusHotkeyId)
             {
-                GitDiffWindow.FocusExisting();
+                GitDiffWindow.FocusOrRestore((DataContext as MainViewModel)?.MovementSpeed ?? 1200.0);
             }
             else if (id == 9000) // デフォルトのホットキー (Win+Alt+Z)
             {

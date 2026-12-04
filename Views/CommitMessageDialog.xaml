@@ -17,7 +17,7 @@
                     <Button Content="コミット" Click="CommitButton_Click" Foreground="White" Background="#007ACC" Padding="14,5" Margin="0,0,8,0"/>
                     <Button x:Name="CancelButton" Content="キャンセル" IsCancel="True" Foreground="White" Background="#444444" Padding="14,5"/>
                 </StackPanel>
-                <TextBlock Text="Enter: 実行 / Shift+Enter: 改行" Foreground="#999999" FontSize="10" VerticalAlignment="Center"/>
+                <TextBlock Text="Ctrl+Enter でコミット · Enter で改行" Foreground="#999999" FontSize="10" VerticalAlignment="Center"/>
             </DockPanel>
         </Grid>
     </Border>

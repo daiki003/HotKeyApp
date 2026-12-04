@@ -8,6 +8,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using HotKeyCommandApp.Services;
 using HotKeyCommandApp.Views.Controls;
+using LibGit2Sharp;
 
 namespace HotKeyCommandApp.Views
 {
@@ -15,6 +16,10 @@ namespace HotKeyCommandApp.Views
     {
         private const string TabReorderDataFormat = "HotKeyCommandApp.GitDiffRepositoryTab";
         private static readonly string PlacementPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "git_diff_window_placement.json");
+        private static readonly string SessionPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "git_diff_session.json");
+        private int _diffFontSize;
+        private bool _suspendSessionSave = true;
+        private bool _closingLastTab;
         private Point _tabDragStartPoint;
         private TabItem _draggedTab;
         private WindowState _lastNonMinimizedWindowState = WindowState.Normal;
@@ -37,18 +42,35 @@ namespace HotKeyCommandApp.Views
             window.FocusWindow();
         }
 
-        public static void FocusExisting()
+        public static void FocusOrRestore(double movementSpeed = 1200.0)
         {
-            Application.Current.Windows.OfType<GitDiffWindow>().FirstOrDefault()?.FocusWindow();
+            var window = Application.Current.Windows.OfType<GitDiffWindow>().FirstOrDefault();
+            if (window == null)
+            {
+                var session = LoadSession();
+                if (session.Repositories.Length == 0) return;
+                window = new GitDiffWindow(session, null, movementSpeed);
+                window.Show();
+            }
+            window.FocusWindow();
         }
 
         public GitDiffWindow(string repositoryPath, double movementSpeed = 1200.0)
+            : this(LoadSession(), repositoryPath, movementSpeed) { }
+
+        private GitDiffWindow(DiffSession session, string repositoryPath, double movementSpeed)
         {
             InitializeComponent();
             RestorePlacement();
             _lastNonMinimizedWindowState = WindowState;
             StateChanged += (_, _) => { if (WindowState != WindowState.Minimized) _lastNonMinimizedWindowState = WindowState; };
-            SelectRepository(repositoryPath, movementSpeed);
+            _diffFontSize = Math.Clamp(session.FontSize, 8, 32);
+            foreach (string path in session.Repositories) GetOrAddRepository(path, movementSpeed);
+            if (repositoryPath != null) SelectRepository(repositoryPath, movementSpeed);
+            else if (FindRepositoryTab(session.SelectedRepository) is { } selected) RepositoryTabs.SelectedItem = selected;
+            else RepositoryTabs.SelectedIndex = 0;
+            _suspendSessionSave = false;
+            SaveSession();
             ContentRendered += (_, _) => FocusActiveViewIfNeeded();
             Activated += (_, _) =>
             {
@@ -63,6 +85,55 @@ namespace HotKeyCommandApp.Views
         }
 
         private sealed record WindowPlacement(double Left, double Top, double Width, double Height, bool Maximized);
+        private sealed record DiffSession
+        {
+            public int FontSize { get; init; } = GitDiffRepositoryView.DefaultDiffFontSize;
+            public string[] Repositories { get; init; } = Array.Empty<string>();
+            public string SelectedRepository { get; init; }
+        }
+
+        private static DiffSession LoadSession()
+        {
+            try
+            {
+                if (!File.Exists(SessionPath)) return new DiffSession();
+                var session = JsonSerializer.Deserialize<DiffSession>(File.ReadAllText(SessionPath)) ?? new DiffSession();
+                return session with { Repositories = (session.Repositories ?? Array.Empty<string>()).Where(IsAvailableRepository).ToArray() };
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                Logger.Log($"[GitDiff] セッションを読み込めませんでした: {ex.GetType().Name}");
+                return new DiffSession();
+            }
+        }
+
+        private static bool IsAvailableRepository(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) || !Directory.Exists(path)) return false;
+            try { return Repository.IsValid(path); }
+            catch (Exception ex) when (ex is LibGit2SharpException or IOException or UnauthorizedAccessException or ArgumentException) { return false; }
+        }
+
+        private void SaveSession()
+        {
+            if (_suspendSessionSave) return;
+            var session = new DiffSession
+            {
+                FontSize = _diffFontSize,
+                Repositories = _closingLastTab ? Array.Empty<string>() : RepositoryViews.Select(view => view.RepositoryPath).ToArray(),
+                SelectedRepository = _closingLastTab ? null : ActiveView?.RepositoryPath
+            };
+            try
+            {
+                string temporaryPath = SessionPath + ".tmp";
+                File.WriteAllText(temporaryPath, JsonSerializer.Serialize(session));
+                File.Move(temporaryPath, SessionPath, overwrite: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Logger.Log($"[GitDiff] セッションを保存できませんでした: {ex.GetType().Name}");
+            }
+        }
 
         private void RestorePlacement()
         {
@@ -111,18 +182,31 @@ namespace HotKeyCommandApp.Views
             ActiveView.FocusFileList();
         }
 
+        private TabItem FindRepositoryTab(string repositoryPath) => RepositoryTabs.Items.Cast<TabItem>().FirstOrDefault(item =>
+            string.Equals(((GitDiffRepositoryView)item.Content).RepositoryPath, repositoryPath, StringComparison.OrdinalIgnoreCase));
+
         private void SelectRepository(string repositoryPath, double movementSpeed)
         {
             string fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(repositoryPath));
-            var tab = RepositoryTabs.Items.Cast<TabItem>().FirstOrDefault(item =>
-                string.Equals(((GitDiffRepositoryView)item.Content).RepositoryPath, fullPath, StringComparison.OrdinalIgnoreCase));
-            if (tab == null)
-            {
-                var view = new GitDiffRepositoryView(fullPath, movementSpeed);
-                tab = new TabItem { Header = view.ViewModel, Content = view, ToolTip = fullPath };
-                RepositoryTabs.Items.Add(tab);
-            }
-            RepositoryTabs.SelectedItem = tab;
+            RepositoryTabs.SelectedItem = GetOrAddRepository(fullPath, movementSpeed);
+        }
+
+        private TabItem GetOrAddRepository(string repositoryPath, double movementSpeed)
+        {
+            if (FindRepositoryTab(repositoryPath) is { } existing) return existing;
+            var view = new GitDiffRepositoryView(repositoryPath, movementSpeed);
+            view.SetDiffFontSize(_diffFontSize);
+            view.DiffFontSizeChanged += OnDiffFontSizeChanged;
+            var tab = new TabItem { Header = view.ViewModel, Content = view, ToolTip = view.RepositoryPath };
+            RepositoryTabs.Items.Add(tab);
+            return tab;
+        }
+
+        private void OnDiffFontSizeChanged(int size)
+        {
+            _diffFontSize = size;
+            foreach (var view in RepositoryViews) view.SetDiffFontSize(size);
+            SaveSession();
         }
 
         private void FocusWindow()
@@ -144,6 +228,7 @@ namespace HotKeyCommandApp.Views
         {
             if (e.Source != RepositoryTabs) return;
             DataContext = ActiveView?.ViewModel;
+            SaveSession();
             var selected = ActiveView;
             Dispatcher.BeginInvoke(() =>
             {
@@ -160,9 +245,16 @@ namespace HotKeyCommandApp.Views
         private void CloseTab(TabItem tab)
         {
             if (tab.Content is not GitDiffRepositoryView view || view.ViewModel.IsOperating) return;
-            if (RepositoryTabs.Items.Count == 1) { Close(); return; }
+            if (RepositoryTabs.Items.Count == 1)
+            {
+                _closingLastTab = true;
+                try { Close(); }
+                finally { _closingLastTab = false; }
+                return;
+            }
             RepositoryTabs.Items.Remove(tab);
             view.Dispose();
+            SaveSession();
         }
 
         private void TabHeader_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -213,7 +305,7 @@ namespace HotKeyCommandApp.Views
             if (sourceIndex < 0 || targetIndex < 0) return;
             int insertionIndex = targetIndex + (e.GetPosition(header).X >= header.ActualWidth / 2 ? 1 : 0);
             if (sourceIndex < insertionIndex) insertionIndex--;
-            RepositoryTabs.MoveTab(source, insertionIndex);
+            MoveRepositoryTab(source, insertionIndex);
             e.Effects = DragDropEffects.Move;
             e.Handled = true;
         }
@@ -229,7 +321,20 @@ namespace HotKeyCommandApp.Views
         {
             if (RepositoryViews.Any(view => view.ViewModel.IsOperating)) { e.Cancel = true; return; }
             base.OnClosing(e);
-            if (!e.Cancel) SavePlacement();
+            if (!e.Cancel)
+            {
+                SavePlacement();
+                SaveSession();
+            }
+        }
+
+        private void MoveRepositoryTab(TabItem tab, int targetIndex)
+        {
+            _suspendSessionSave = true;
+            bool moved;
+            try { moved = RepositoryTabs.MoveTab(tab, targetIndex); }
+            finally { _suspendSessionSave = false; }
+            if (moved) SaveSession();
         }
 
         private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -263,7 +368,8 @@ namespace HotKeyCommandApp.Views
             {
                 if (e.Key is Key.PageUp or Key.PageDown)
                 {
-                    RepositoryTabs.MoveSelectedTab(e.Key == Key.PageDown ? 1 : -1);
+                    if (RepositoryTabs.SelectedItem is TabItem tab)
+                        MoveRepositoryTab(tab, Math.Clamp(RepositoryTabs.SelectedIndex + (e.Key == Key.PageDown ? 1 : -1), 0, RepositoryTabs.Items.Count - 1));
                     ActiveView?.FocusFileList();
                     e.Handled = true;
                     return;

@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.CompilerServices;
@@ -22,6 +23,8 @@ namespace HotKeyCommandApp.ViewModels
         private CancellationTokenSource _diffCts;
         private CancellationTokenSource _searchCts;
         private readonly Dictionary<string, int> _manualOrder = new(StringComparer.Ordinal);
+        private readonly FileCollection _files = new();
+        private bool _replacingFiles;
         private bool _selectingSearchMatch;
         private bool _disposed;
 
@@ -51,13 +54,16 @@ namespace HotKeyCommandApp.ViewModels
                 if (_disposed || IsBusy || value == (int)Mode) return;
                 _mode = (GitDiffMode)value;
                 NotifyModeChanged();
-                _ = RefreshAsync();
+                _ = RefreshAsync(refreshRepositoryInfo: false);
             }
         }
         private void NotifyModeChanged()
         {
             CancelSearch();
             SelectedFile = null;
+            ReplaceFileList(Array.Empty<GitDiffFile>());
+            Overview = "読み込み中...";
+            Message = "ファイル一覧を読み込んでいます...";
             OnPropertyChanged(nameof(Mode));
             OnPropertyChanged(nameof(SelectedModeIndex));
             OnPropertyChanged(nameof(IsWorkingMode));
@@ -80,7 +86,7 @@ namespace HotKeyCommandApp.ViewModels
                 OnPropertyChanged();
                 _mode = GitDiffMode.Commit;
                 NotifyModeChanged();
-                _ = RefreshAsync();
+                _ = RefreshAsync(refreshRepositoryInfo: false);
             }
         }
         private GitDiffSortOrder _sortOrder;
@@ -144,7 +150,7 @@ namespace HotKeyCommandApp.ViewModels
             private set { _baseBranch = value; OnPropertyChanged(); OnPropertyChanged(nameof(BaseBranchDisplay)); OnPropertyChanged(nameof(CanUpdateFromBase)); }
         }
         public string BaseBranchDisplay => string.IsNullOrWhiteSpace(BaseBranch) ? "未設定" : BaseBranch;
-        public ObservableCollection<GitDiffFile> Files { get; } = new();
+        public ObservableCollection<GitDiffFile> Files => _files;
         public ListCollectionView FileView { get; }
         public event PropertyChangedEventHandler PropertyChanged;
 
@@ -154,7 +160,7 @@ namespace HotKeyCommandApp.ViewModels
             get => _selectedFile;
             set
             {
-                if (ReferenceEquals(_selectedFile, value)) return;
+                if (_replacingFiles || ReferenceEquals(_selectedFile, value)) return;
                 _selectedFile = value;
                 if (!_selectingSearchMatch && !SearchAllFiles) CancelSearch();
                 OnPropertyChanged();
@@ -202,6 +208,9 @@ namespace HotKeyCommandApp.ViewModels
         public bool CanUpdateFromBase => CanOperateCurrentBranch && !string.IsNullOrWhiteSpace(BaseBranch);
         public Task UpdateFromBaseAsync() => RunBranchOperationAsync(() => new GitBaseUpdateService(_repositoryPath).UpdateAsync(BaseBranch),
             "ベースブランチを取り込み、退避した変更を復元しました。復元したスタッシュは削除しました。");
+        public bool CanRefreshBase => !IsBusy && !string.IsNullOrWhiteSpace(BaseBranch);
+        public Task RefreshBaseAsync() => RunOperationAsync(() => new GitBaseUpdateService(_repositoryPath).RefreshBaseAsync(BaseBranch),
+            $"ベースブランチ「{BaseBranch}」を最新化しました。");
 
         private string _searchText = string.Empty;
         public string SearchText { get => _searchText; set { if (_searchText == value) return; _searchText = value; OnPropertyChanged(); CancelSearch(); } }
@@ -217,7 +226,7 @@ namespace HotKeyCommandApp.ViewModels
         public GitDiffSearchResult SelectedSearchResult
         {
             get => _selectedSearchResult;
-            set { _selectedSearchResult = value; OnPropertyChanged(); if (value != null) _ = NavigateSearchResultAsync(value); }
+            private set { _selectedSearchResult = value; OnPropertyChanged(); }
         }
 
         private void CancelSearch()
@@ -229,19 +238,21 @@ namespace HotKeyCommandApp.ViewModels
             IsSearching = false;
         }
 
-        public async Task SearchAsync()
+        public async Task SearchAsync(bool fromTyping = false, int direction = 1)
         {
             CancelSearch();
-            if (_disposed || IsBusy || string.IsNullOrWhiteSpace(SearchText)) return;
+            if (_disposed || string.IsNullOrWhiteSpace(SearchText)) return;
             _searchCts?.Dispose();
             _searchCts = new CancellationTokenSource();
             var token = _searchCts.Token;
             string query = SearchText;
-            var files = SearchAllFiles ? Files.ToArray() : SelectedFile == null ? Array.Empty<GitDiffFile>() : new[] { SelectedFile };
             IsSearching = true;
-            SearchStatus = "検索中...";
             try
             {
+                if (fromTyping) await Task.Delay(150, token);
+                if (IsBusy) return;
+                var files = SearchAllFiles ? Files.ToArray() : SelectedFile == null ? Array.Empty<GitDiffFile>() : new[] { SelectedFile };
+                SearchStatus = "検索中...";
                 var results = await Task.Run(() =>
                 {
                     var matches = new List<GitDiffSearchResult>();
@@ -269,7 +280,7 @@ namespace HotKeyCommandApp.ViewModels
                 if (token.IsCancellationRequested || _disposed) return;
                 foreach (var result in results) SearchResults.Add(result);
                 SearchStatus = results.Count >= 5000 ? "5,000 件まで表示しています。検索語を絞り込んでください。" : $"{results.Count} 件（大文字・小文字を区別しない／差分と前後の行）";
-                if (results.Count > 0) SelectedSearchResult = results[0];
+                if (results.Count > 0) await NavigateSearchResultAsync(direction < 0 ? results[^1] : results[0]);
             }
             catch (OperationCanceledException) { }
             catch (Exception ex) { if (!token.IsCancellationRequested && !_disposed) SearchStatus = $"検索に失敗しました。{ex.Message}"; }
@@ -278,21 +289,26 @@ namespace HotKeyCommandApp.ViewModels
 
         private async Task NavigateSearchResultAsync(GitDiffSearchResult result)
         {
-            if (_disposed || IsBusy || !Files.Contains(result.File)) return;
-            _selectingSearchMatch = true;
-            try { SelectedFile = Files.First(file => file == result.File); }
-            finally { _selectingSearchMatch = false; }
-            await LoadDiffAsync(SelectedFile, fullContent: true);
+            if (_disposed || IsBusy || Files.FirstOrDefault(file => file == result.File) is not { } file) return;
+            SelectedSearchResult = result;
+            if (SelectedFile != file || result.LineIndex >= Lines.Count || Lines[result.LineIndex] != result.Line)
+            {
+                _selectingSearchMatch = true;
+                try { SelectedFile = file; }
+                finally { _selectingSearchMatch = false; }
+                await LoadDiffAsync(file, fullContent: true);
+            }
             if (_disposed || SelectedSearchResult != result || SelectedFile != result.File) return;
             if (result.LineIndex < Lines.Count && Lines[result.LineIndex] == result.Line) SearchMatchRequested?.Invoke(result);
             else SearchStatus = "差分が変更されました。もう一度検索してください。";
         }
 
-        public void NextSearchResult(int direction)
+        public Task NextSearchResultAsync(int direction)
         {
-            if (SearchResults.Count == 0) return;
+            if (SearchResults.Count == 0) return SearchAsync(direction: direction);
             int index = SearchResults.IndexOf(SelectedSearchResult);
-            SelectedSearchResult = SearchResults[(index + direction + SearchResults.Count) % SearchResults.Count];
+            if (index < 0) return NavigateSearchResultAsync(direction < 0 ? SearchResults[^1] : SearchResults[0]);
+            return NavigateSearchResultAsync(SearchResults[(index + direction + SearchResults.Count) % SearchResults.Count]);
         }
 
         public Task StageFileAsync(GitDiffFile file) => file == null || file.IsReadOnly ? Task.CompletedTask : RunOperationAsync(() => _stageService.StageFileAsync(file), $"{file.FileName} をステージしました。");
@@ -400,7 +416,9 @@ namespace HotKeyCommandApp.ViewModels
             finally { IsOperating = false; }
         }
 
-        public async Task RefreshAsync()
+        public Task RefreshAsync() => RefreshAsync(refreshRepositoryInfo: true);
+
+        private async Task RefreshAsync(bool refreshRepositoryInfo)
         {
             if (_disposed) return;
             CancelSearch();
@@ -409,15 +427,17 @@ namespace HotKeyCommandApp.ViewModels
             _refreshCts = new CancellationTokenSource();
             var token = _refreshCts.Token;
             var initialSelection = SelectedFile;
-            string selectedKey = initialSelection?.Key;
             IsRefreshing = true;
-            _settingsManager.LoadSettings();
-            BaseBranch = _settingsManager.CurrentSettings.RepositoryNameMappings.FirstOrDefault(mapping =>
-                string.Equals(Path.TrimEndingDirectorySeparator(mapping.Path ?? string.Empty), _repositoryPath, StringComparison.OrdinalIgnoreCase))
-                ?.BaseBranch?.Trim() ?? string.Empty;
             try
             {
                 var mode = Mode;
+                if (refreshRepositoryInfo || mode == GitDiffMode.BaseBranch)
+                {
+                    _settingsManager.LoadSettings();
+                    BaseBranch = _settingsManager.CurrentSettings.RepositoryNameMappings.FirstOrDefault(mapping =>
+                        string.Equals(Path.TrimEndingDirectorySeparator(mapping.Path ?? string.Empty), _repositoryPath, StringComparison.OrdinalIgnoreCase))
+                        ?.BaseBranch?.Trim() ?? string.Empty;
+                }
                 string revision = mode == GitDiffMode.Commit ? SelectedCommit?.Sha : BaseBranch;
                 var filesTask = Task.Run(() =>
                 {
@@ -431,30 +451,37 @@ namespace HotKeyCommandApp.ViewModels
                         return (Files: (IReadOnlyList<GitDiffFile>)Array.Empty<GitDiffFile>(), Error: ex);
                     }
                 }, token);
-                var branchTask = Task.Run(() => _service.ReadBranchInfo(token), token);
-                var commitsTask = Task.Run(() => _service.ReadRecentCommits(token), token);
-                await Task.WhenAll(filesTask, branchTask, commitsTask);
-                var snapshot = (Result: await filesTask, Branch: await branchTask);
+                if (refreshRepositoryInfo)
+                {
+                    var branchTask = Task.Run(() => _service.ReadBranchInfo(token), token);
+                    var commitsTask = Task.Run(() => _service.ReadRecentCommits(token), token);
+                    await Task.WhenAll(filesTask, branchTask, commitsTask);
+                    if (token.IsCancellationRequested || _disposed) return;
+                    var branch = await branchTask;
+                    CurrentBranch = branch.CurrentBranch;
+                    CurrentBranchName = branch.BranchName;
+                    SetTrackingInfo(branch);
+                    var commits = await commitsTask;
+                    if (!RecentCommits.SequenceEqual(commits))
+                    {
+                        RecentCommits.Clear();
+                        foreach (var commit in commits) RecentCommits.Add(commit);
+                        OnPropertyChanged(nameof(SelectedCommit));
+                    }
+                }
+                var result = await filesTask;
                 if (token.IsCancellationRequested || _disposed) return;
-                var files = snapshot.Result.Files;
-                CurrentBranch = snapshot.Branch.CurrentBranch;
-                CurrentBranchName = snapshot.Branch.BranchName;
-                SetTrackingInfo(snapshot.Branch);
-                RecentCommits.Clear();
-                foreach (var commit in await commitsTask) RecentCommits.Add(commit);
-                OnPropertyChanged(nameof(SelectedCommit));
-                if (snapshot.Result.Error != null)
+                if (result.Error != null)
                 {
                     SelectedFile = null;
                     ApplyFileSnapshot(Array.Empty<GitDiffFile>());
                     Overview = "読み込み失敗";
-                    Message = $"ファイル一覧を取得できませんでした。\n{snapshot.Result.Error.Message}";
+                    Message = $"ファイル一覧を取得できませんでした。\n{result.Error.Message}";
                     return;
                 }
-                ApplyFileSnapshot(files);
                 var previousSelection = SelectedFile;
-                if (previousSelection != null && !ReferenceEquals(previousSelection, initialSelection))
-                    selectedKey = previousSelection.Key;
+                string selectedKey = (previousSelection ?? initialSelection)?.Key;
+                ApplyFileSnapshot(result.Files);
                 SelectedFile = Files.FirstOrDefault(file => file.Key == selectedKey) ?? Files.FirstOrDefault();
                 if (ReferenceEquals(previousSelection, SelectedFile) && SelectedFile != null)
                     await LoadDiffAsync(SelectedFile, preserveDisplay: true);
@@ -474,8 +501,11 @@ namespace HotKeyCommandApp.ViewModels
                 OnPropertyChanged(nameof(CanCommitStagedChanges));
                 OnPropertyChanged(nameof(CommitStagedToolTip));
                 Overview = "読み込み失敗";
-                CurrentBranch = "取得失敗";
-                TrackingStatusText = "取得失敗";
+                if (refreshRepositoryInfo)
+                {
+                    CurrentBranch = "取得失敗";
+                    TrackingStatusText = "取得失敗";
+                }
                 Message = $"ファイル一覧を取得できませんでした。\n{ex.Message}";
             }
             finally { if (!token.IsCancellationRequested && !_disposed) IsRefreshing = false; }
@@ -488,20 +518,16 @@ namespace HotKeyCommandApp.ViewModels
                 _stashPreparedPaths.IntersectWith(snapshot.SelectMany(file => new[] { file.Path, file.OldPath }).Where(path => !string.IsNullOrEmpty(path)));
                 ExpandRelatedPaths(_stashPreparedPaths, snapshot);
             }
-            var files = snapshot.Select(file => file with { IsStashPrepared = !file.IsReadOnly && _stashPreparedPaths.Contains(file.Path) })
+            var files = snapshot.Select(file =>
+                {
+                    bool prepared = !file.IsReadOnly && _stashPreparedPaths.Contains(file.Path);
+                    return file.IsStashPrepared == prepared ? file : file with { IsStashPrepared = prepared };
+                })
                 .OrderBy(file => file.IsStashPrepared ? 2 : file.IsStaged ? 1 : 0)
                 .ThenBy(file => _sortOrder == GitDiffSortOrder.Manual ? _manualOrder.GetValueOrDefault(file.Key, int.MaxValue) : 0)
                 .ThenBy(file => _sortOrder == GitDiffSortOrder.FileName ? file.FileName : _sortOrder == GitDiffSortOrder.Change ? file.Change : string.Empty, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(file => file.Path, StringComparer.OrdinalIgnoreCase).ToArray();
-            var fileSet = files.ToHashSet();
-            for (int i = Files.Count - 1; i >= 0; i--)
-                if (!fileSet.Contains(Files[i])) Files.RemoveAt(i);
-            for (int i = 0; i < files.Length; i++)
-            {
-                int existingIndex = Files.IndexOf(files[i]);
-                if (existingIndex < 0) Files.Insert(i, files[i]);
-                else if (existingIndex != i) Files.Move(existingIndex, i);
-            }
+            ReplaceFileList(files);
             OnPropertyChanged(nameof(HasStagedChanges));
             OnPropertyChanged(nameof(HasUnstagedChanges));
             OnPropertyChanged(nameof(StashPreparedFileCount));
@@ -510,6 +536,32 @@ namespace HotKeyCommandApp.ViewModels
             OnPropertyChanged(nameof(CommitStagedToolTip));
             Overview = IsWorkingMode ? $"未ステージ {files.Count(file => !file.IsStaged && !file.IsStashPrepared)} 件  /  ステージ済み {files.Count(file => file.IsStaged && !file.IsStashPrepared)} 件  /  スタッシュ準備 {StashPreparedFileCount} 件"
                 : Mode == GitDiffMode.Commit ? $"{SelectedCommit?.Display}  /  {files.Length} ファイル" : $"{BaseBranchDisplay} → 作業ツリー（未コミット含む）  /  {files.Length} ファイル";
+        }
+
+        private void ReplaceFileList(GitDiffFile[] files)
+        {
+            if (Files.SequenceEqual(files)) return;
+            int selectedIndex = Array.IndexOf(files, SelectedFile);
+            if (selectedIndex >= 0) files[selectedIndex] = SelectedFile;
+
+            // 一覧の再構築中に WPF が選択を解除しても、差分表示を消さずに保持する。
+            _replacingFiles = true;
+            try { _files.ReplaceAll(files); }
+            finally { _replacingFiles = false; }
+            if (selectedIndex >= 0) OnPropertyChanged(nameof(SelectedFile));
+        }
+
+        private sealed class FileCollection : ObservableCollection<GitDiffFile>
+        {
+            public void ReplaceAll(GitDiffFile[] files)
+            {
+                CheckReentrancy();
+                Items.Clear();
+                foreach (var file in files) Items.Add(file);
+                OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
+                OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+                OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+            }
         }
 
         private static void ExpandRelatedPaths(HashSet<string> paths, IEnumerable<GitDiffFile> files)
@@ -597,6 +649,8 @@ namespace HotKeyCommandApp.ViewModels
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
             if (name is nameof(IsOperating) or nameof(IsRefreshing) or nameof(CurrentBranchName))
                 PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CanUpdateFromBase)));
+            if (name is nameof(IsOperating) or nameof(IsRefreshing) or nameof(BaseBranch))
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CanRefreshBase)));
         }
     }
 }

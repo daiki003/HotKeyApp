@@ -186,9 +186,18 @@
                             Click="CopyCurrentBranchButton_Click" IsEnabled="{Binding CanCopyCurrentBranch}" Margin="6,0,0,0"
                             ToolTip="現在のブランチ名をコピー" AutomationProperties.Name="現在のブランチ名をコピー"/>
                 </Grid>
-                <TextBlock x:Name="BaseBranchText" Grid.Row="2" Grid.ColumnSpan="2"
-                           Text="{Binding BaseBranchDisplay, StringFormat='ベース: {0}'}" ToolTip="{Binding BaseBranchDisplay}"
-                           Foreground="#E5A93C" FontSize="14" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/>
+                <Grid Grid.Row="2" Grid.ColumnSpan="2" HorizontalAlignment="Left" Margin="0,4,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="BaseBranchText" Text="{Binding BaseBranchDisplay, StringFormat='ベース: {0}'}"
+                               ToolTip="{Binding BaseBranchDisplay}" Foreground="#E5A93C" FontSize="14" FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis" VerticalAlignment="Center"/>
+                    <Button x:Name="RefreshBaseButton" Grid.Column="1" Content="ベースを最新化" Margin="8,0,0,0"
+                            Style="{StaticResource HeaderButtonStyle}" Click="RefreshBaseButton_Click" IsEnabled="{Binding CanRefreshBase}"
+                            ToolTip="リモートからベースブランチの参照だけを更新"/>
+                </Grid>
             </Grid>
         </Border>
         <Grid Grid.Row="1">
@@ -475,20 +484,26 @@
                                        ToolTip="差分の文字サイズ"/>
                             <Button x:Name="IncreaseDiffFontButton" Content="＋" Width="25" Padding="0,4" Click="IncreaseDiffFontButton_Click"
                                     ToolTip="差分の文字を大きくする" AutomationProperties.Name="差分の文字を大きくする"/>
+                            <Button x:Name="DiffLayoutButton" Content="左右比較" Click="DiffLayoutButton_Click" Padding="8,4" Margin="8,0,0,0"/>
                         </StackPanel>
                     </WrapPanel>
                     <StackPanel Margin="0,10,0,0">
                         <DockPanel>
-                            <Button DockPanel.Dock="Right" Content="次へ" Padding="7,3" Click="NextSearchButton_Click" ToolTip="F3"/>
-                            <Button DockPanel.Dock="Right" Content="前へ" Padding="7,3" Margin="4,0" Click="PreviousSearchButton_Click" ToolTip="Shift+F3"/>
-                            <Button DockPanel.Dock="Right" Content="検索" Padding="7,3" Margin="4,0" Click="SearchButton_Click"/>
                             <CheckBox DockPanel.Dock="Right" Content="全差分" IsChecked="{Binding SearchAllFiles}" Foreground="#D4D4D4" VerticalAlignment="Center" Margin="8,0,4,0" ToolTip="選択中のモードの全ファイルを検索"/>
-                            <TextBox x:Name="DiffSearchBox" Text="{Binding SearchText, UpdateSourceTrigger=PropertyChanged}" MinWidth="90" MinHeight="27" Padding="5,3"
-                                     Background="#1E1E1E" Foreground="#D4D4D4" KeyDown="DiffSearchBox_KeyDown" ToolTip="表示中のファイルを検索（Ctrl+F）。全差分の検索は Ctrl+Shift+F"/>
+                            <TextBox x:Name="DiffSearchBox" MinWidth="90" MinHeight="27" Padding="5,3"
+                                     Background="#1E1E1E" Foreground="#D4D4D4" TextChanged="DiffSearchBox_TextChanged"
+                                     ToolTip="入力して検索 · F3 で次へ · Shift+F3 で前へ"/>
                         </DockPanel>
                         <TextBlock Text="{Binding SearchStatus}" Foreground="#A0C4E2" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                        <ListBox x:Name="DiffSearchResults" ItemsSource="{Binding SearchResults}" SelectedItem="{Binding SelectedSearchResult, Mode=TwoWay}"
-                                 MaxHeight="130" Background="#1E1E1E" Foreground="#D4D4D4" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox x:Name="DiffSearchResults" ItemsSource="{Binding SearchResults}" SelectedItem="{Binding SelectedSearchResult, Mode=OneWay}"
+                                 Focusable="False" MaxHeight="130" Background="#1E1E1E" Foreground="#D4D4D4" BorderThickness="0"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                            <ListBox.ItemContainerStyle>
+                                <Style TargetType="ListBoxItem">
+                                    <Setter Property="Focusable" Value="False"/>
+                                    <Setter Property="IsHitTestVisible" Value="False"/>
+                                </Style>
+                            </ListBox.ItemContainerStyle>
                             <ListBox.ItemTemplate><DataTemplate><StackPanel Margin="2,2">
                                 <TextBlock Text="{Binding Location}" Foreground="#8CBFE5" FontSize="11" TextTrimming="CharacterEllipsis"/>
                                 <TextBlock Text="{Binding Preview}" FontFamily="Consolas" FontSize="11" TextTrimming="CharacterEllipsis"/>
@@ -505,7 +520,25 @@
                         </Style>
                     </TextBlock.Style>
                 </TextBlock>
-                <controls:GitDiffTextView x:Name="DiffLines" Grid.Row="2" TextElement.FontFamily="Consolas" TextElement.FontSize="12"/>
+                <Grid Grid.Row="2" TextElement.FontFamily="Consolas" TextElement.FontSize="12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition x:Name="BeforeDiffColumn" Width="0"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Grid x:Name="DiffSideHeaders" Grid.ColumnSpan="2" Visibility="Collapsed" Background="#252526">
+                        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                        <TextBlock Text="変更前" Margin="10,4"/>
+                        <TextBlock Grid.Column="1" Text="変更後" Margin="10,4"/>
+                    </Grid>
+                    <controls:GitDiffTextView x:Name="BeforeDiffLines" Grid.Row="1" Visibility="Collapsed"/>
+                    <controls:GitDiffTextView x:Name="DiffLines" Grid.Row="1" Grid.Column="1"/>
+                    <Border x:Name="DiffSideDivider" Grid.RowSpan="2" Grid.Column="1" Visibility="Collapsed"
+                            Width="1" HorizontalAlignment="Left" Background="#535353" IsHitTestVisible="False"/>
+                </Grid>
             </Grid>
         </Grid>
         <Border Grid.Row="2" Background="#252526" BorderBrush="#3A3A3A" BorderThickness="0,1,0,0" Padding="12,7">
