@@ -47,12 +47,24 @@ namespace HotKeyCommandApp.Views
             var window = Application.Current.Windows.OfType<GitDiffWindow>().FirstOrDefault();
             if (window == null)
             {
-                var session = LoadSession();
-                if (session.Repositories.Length == 0) return;
-                window = new GitDiffWindow(session, null, movementSpeed);
-                window.Show();
+                window = CreateRestoredWindow(movementSpeed);
+                window?.Show();
             }
-            window.FocusWindow();
+            window?.FocusWindow();
+        }
+
+        public static void RestoreSession()
+        {
+            if (Application.Current.Windows.OfType<GitDiffWindow>().Any()) return;
+            CreateRestoredWindow()?.Show();
+        }
+
+        private static GitDiffWindow CreateRestoredWindow(double? movementSpeed = null)
+        {
+            var session = LoadSession();
+            if (session.Repositories.Length == 0) return null;
+            double speed = movementSpeed ?? session.MovementSpeed;
+            return new GitDiffWindow(session, null, double.IsFinite(speed) && speed > 0 ? speed : 1200.0);
         }
 
         public GitDiffWindow(string repositoryPath, double movementSpeed = 1200.0)
@@ -72,11 +84,15 @@ namespace HotKeyCommandApp.Views
             _suspendSessionSave = false;
             SaveSession();
             ContentRendered += (_, _) => FocusActiveViewIfNeeded();
-            Activated += (_, _) =>
+            Activated += async (_, _) =>
             {
-                if (ActiveView?.IsModalDialogOpen != true)
-                    foreach (var view in RepositoryViews) view.RequestRefreshOnActivation();
-                Dispatcher.BeginInvoke(FocusActiveViewIfNeeded, System.Windows.Threading.DispatcherPriority.Loaded);
+                bool modalWasOpen = ActiveView?.IsModalDialogOpen == true;
+                var viewsToRefresh = RepositoryViews.Where(view => view.IsRefreshReady).ToArray();
+                await Task.Delay(150);
+                while (IsActive && Mouse.LeftButton == MouseButtonState.Pressed) await Task.Delay(50);
+                if (!modalWasOpen && IsActive && IsVisible && ActiveView?.IsModalDialogOpen != true)
+                    foreach (var view in viewsToRefresh) view.RequestRefreshOnActivation();
+                if (IsActive && IsVisible) _ = Dispatcher.BeginInvoke(FocusActiveViewIfNeeded, System.Windows.Threading.DispatcherPriority.Loaded);
             };
             Closed += (_, _) =>
             {
@@ -90,6 +106,7 @@ namespace HotKeyCommandApp.Views
             public int FontSize { get; init; } = GitDiffRepositoryView.DefaultDiffFontSize;
             public string[] Repositories { get; init; } = Array.Empty<string>();
             public string SelectedRepository { get; init; }
+            public double MovementSpeed { get; init; } = 1200.0;
         }
 
         private static DiffSession LoadSession()
@@ -121,7 +138,8 @@ namespace HotKeyCommandApp.Views
             {
                 FontSize = _diffFontSize,
                 Repositories = _closingLastTab ? Array.Empty<string>() : RepositoryViews.Select(view => view.RepositoryPath).ToArray(),
-                SelectedRepository = _closingLastTab ? null : ActiveView?.RepositoryPath
+                SelectedRepository = _closingLastTab ? null : ActiveView?.RepositoryPath,
+                MovementSpeed = ActiveView?.ViewModel.MovementSpeed ?? 1200.0
             };
             try
             {
@@ -339,6 +357,22 @@ namespace HotKeyCommandApp.Views
 
         private async void Window_PreviewKeyDown(object sender, KeyEventArgs e)
         {
+            if (ActiveView?.TryCopyDiffSelection(e) == true) return;
+            if (Keyboard.Modifiers == ModifierKeys.None && e.Key is Key.Up or Key.Down &&
+                (Keyboard.FocusedElement == null || ReferenceEquals(Keyboard.FocusedElement, this) ||
+                 ReferenceEquals(Keyboard.FocusedElement, ActiveView) || Keyboard.FocusedElement is TabItem or TabControl ||
+                 ActiveView?.IsEmptyFileListFocused == true))
+            {
+                ActiveView?.FocusFromEmptyArrow();
+                e.Handled = true;
+                return;
+            }
+            if (Keyboard.Modifiers == ModifierKeys.None && e.Key is Key.PageUp or Key.PageDown)
+            {
+                ActiveView?.SwitchDiffMode(e.Key == Key.PageDown ? 1 : -1);
+                e.Handled = true;
+                return;
+            }
             if (Keyboard.Modifiers == ModifierKeys.Control)
             {
                 if (e.Key is Key.PageUp or Key.PageDown)

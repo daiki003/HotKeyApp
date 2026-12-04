@@ -19,6 +19,7 @@ namespace HotKeyCommandApp.ViewModels
         private readonly GitSettingsManager _settingsManager;
         private readonly string _repositoryPath;
         private GitDiffContent _displayedDiff;
+        private string _displayedFileKey;
         private CancellationTokenSource _refreshCts;
         private CancellationTokenSource _diffCts;
         private CancellationTokenSource _searchCts;
@@ -26,6 +27,7 @@ namespace HotKeyCommandApp.ViewModels
         private readonly FileCollection _files = new();
         private bool _replacingFiles;
         private bool _selectingSearchMatch;
+        private int _searchGeneration;
         private bool _disposed;
 
         public GitDiffViewModel(string repositoryPath, double movementSpeed = 1200.0)
@@ -81,7 +83,7 @@ namespace HotKeyCommandApp.ViewModels
             get => _selectedCommit;
             set
             {
-                if (_disposed || IsBusy || value == null || value == _selectedCommit && Mode == GitDiffMode.Commit) return;
+                if (_disposed || IsOperating || value == null || value == _selectedCommit && Mode == GitDiffMode.Commit) return;
                 _selectedCommit = value;
                 OnPropertyChanged();
                 _mode = GitDiffMode.Commit;
@@ -162,7 +164,7 @@ namespace HotKeyCommandApp.ViewModels
             {
                 if (_replacingFiles || ReferenceEquals(_selectedFile, value)) return;
                 _selectedFile = value;
-                if (!_selectingSearchMatch && !SearchAllFiles) CancelSearch();
+                if (!_selectingSearchMatch && !SearchAllFiles) ScheduleSearch();
                 OnPropertyChanged();
                 OnPropertyChanged(nameof(SelectedFilePath));
                 OnPropertyChanged(nameof(Comparison));
@@ -213,10 +215,21 @@ namespace HotKeyCommandApp.ViewModels
             $"ベースブランチ「{BaseBranch}」を最新化しました。");
 
         private string _searchText = string.Empty;
-        public string SearchText { get => _searchText; set { if (_searchText == value) return; _searchText = value; OnPropertyChanged(); CancelSearch(); } }
+        public string SearchText { get => _searchText; set { if (_searchText == value) return; _searchText = value; OnPropertyChanged(); ScheduleSearch(); } }
         private bool _searchAllFiles;
-        public bool SearchAllFiles { get => _searchAllFiles; set { if (_searchAllFiles == value) return; _searchAllFiles = value; OnPropertyChanged(); CancelSearch(); } }
-        public ObservableCollection<GitDiffSearchResult> SearchResults { get; } = new();
+        public bool SearchAllFiles { get => _searchAllFiles; set { if (_searchAllFiles == value) return; _searchAllFiles = value; OnPropertyChanged(); ScheduleSearch(); } }
+        public ObservableCollection<GitDiffSearchResult> SearchResults { get; } = new BulkSearchResultCollection();
+        private sealed class BulkSearchResultCollection : ObservableCollection<GitDiffSearchResult>
+        {
+            public void ReplaceAll(IEnumerable<GitDiffSearchResult> results)
+            {
+                Items.Clear();
+                foreach (var result in results) Items.Add(result);
+                OnPropertyChanged(new PropertyChangedEventArgs(nameof(Count)));
+                OnPropertyChanged(new PropertyChangedEventArgs("Item[]"));
+                OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
+            }
+        }
         private string _searchStatus = string.Empty;
         public string SearchStatus { get => _searchStatus; private set { _searchStatus = value; OnPropertyChanged(); } }
         private bool _isSearching;
@@ -226,31 +239,48 @@ namespace HotKeyCommandApp.ViewModels
         public GitDiffSearchResult SelectedSearchResult
         {
             get => _selectedSearchResult;
-            private set { _selectedSearchResult = value; OnPropertyChanged(); }
+            private set { if (_selectedSearchResult == value) return; _selectedSearchResult = value; OnPropertyChanged(); }
         }
 
         private void CancelSearch()
         {
-            _searchCts?.Cancel();
-            SearchResults.Clear();
+            _searchGeneration++;
+            var previousSearch = _searchCts;
+            _searchCts = null;
+            if (previousSearch != null) _ = CancelAndDisposeSearchAsync(previousSearch);
             SelectedSearchResult = null;
+            if (SearchResults.Count > 0) SearchResults.Clear();
             SearchStatus = string.Empty;
             IsSearching = false;
         }
 
-        public async Task SearchAsync(bool fromTyping = false, int direction = 1)
+        private async void ScheduleSearch()
         {
             CancelSearch();
             if (_disposed || string.IsNullOrWhiteSpace(SearchText)) return;
-            _searchCts?.Dispose();
+            int generation = _searchGeneration;
+            await Task.Delay(200);
+            while (!_disposed && generation == _searchGeneration && IsBusy) await Task.Delay(100);
+            if (!_disposed && generation == _searchGeneration) await SearchAsync();
+        }
+
+        private static async Task CancelAndDisposeSearchAsync(CancellationTokenSource source)
+        {
+            try { await source.CancelAsync(); }
+            catch (AggregateException) { }
+            finally { source.Dispose(); }
+        }
+
+        public async Task SearchAsync(int direction = 1)
+        {
+            CancelSearch();
+            if (_disposed || IsBusy || string.IsNullOrWhiteSpace(SearchText)) return;
             _searchCts = new CancellationTokenSource();
             var token = _searchCts.Token;
             string query = SearchText;
             IsSearching = true;
             try
             {
-                if (fromTyping) await Task.Delay(150, token);
-                if (IsBusy) return;
                 var files = SearchAllFiles ? Files.ToArray() : SelectedFile == null ? Array.Empty<GitDiffFile>() : new[] { SelectedFile };
                 SearchStatus = "検索中...";
                 var results = await Task.Run(() =>
@@ -278,7 +308,7 @@ namespace HotKeyCommandApp.ViewModels
                     return matches;
                 }, token);
                 if (token.IsCancellationRequested || _disposed) return;
-                foreach (var result in results) SearchResults.Add(result);
+                ((BulkSearchResultCollection)SearchResults).ReplaceAll(results);
                 SearchStatus = results.Count >= 5000 ? "5,000 件まで表示しています。検索語を絞り込んでください。" : $"{results.Count} 件（大文字・小文字を区別しない／差分と前後の行）";
                 if (results.Count > 0) await NavigateSearchResultAsync(direction < 0 ? results[^1] : results[0]);
             }
@@ -291,12 +321,13 @@ namespace HotKeyCommandApp.ViewModels
         {
             if (_disposed || IsBusy || Files.FirstOrDefault(file => file == result.File) is not { } file) return;
             SelectedSearchResult = result;
-            if (SelectedFile != file || result.LineIndex >= Lines.Count || Lines[result.LineIndex] != result.Line)
+            bool sameDisplay = _displayedFileKey == file.Key;
+            if (SelectedFile != file || !sameDisplay || result.LineIndex >= Lines.Count || Lines[result.LineIndex] != result.Line)
             {
                 _selectingSearchMatch = true;
                 try { SelectedFile = file; }
                 finally { _selectingSearchMatch = false; }
-                await LoadDiffAsync(file, fullContent: true);
+                await LoadDiffAsync(file, preserveDisplay: sameDisplay, fullContent: true);
             }
             if (_disposed || SelectedSearchResult != result || SelectedFile != result.File) return;
             if (result.LineIndex < Lines.Count && Lines[result.LineIndex] == result.Line) SearchMatchRequested?.Invoke(result);
@@ -508,7 +539,14 @@ namespace HotKeyCommandApp.ViewModels
                 }
                 Message = $"ファイル一覧を取得できませんでした。\n{ex.Message}";
             }
-            finally { if (!token.IsCancellationRequested && !_disposed) IsRefreshing = false; }
+            finally
+            {
+                if (!token.IsCancellationRequested && !_disposed)
+                {
+                    IsRefreshing = false;
+                    if (!string.IsNullOrWhiteSpace(SearchText)) ScheduleSearch();
+                }
+            }
         }
 
         private void ApplyFileSnapshot(IReadOnlyList<GitDiffFile> snapshot)
@@ -604,6 +642,7 @@ namespace HotKeyCommandApp.ViewModels
             if (!preserveDisplay)
             {
                 _displayedDiff = null;
+                _displayedFileKey = null;
                 OnPropertyChanged(nameof(CanStageLines));
                 OnPropertyChanged(nameof(CanDiscardFile));
                 Lines = Array.Empty<GitDiffLine>();
@@ -613,13 +652,14 @@ namespace HotKeyCommandApp.ViewModels
             if (!preserveDisplay) Message = "差分を読み込んでいます...";
             try
             {
-                var previousDiff = preserveDisplay ? _displayedDiff : null;
+                var previousDiff = preserveDisplay && !fullContent ? _displayedDiff : null;
                 var diff = await Task.Run(() => _service.ReadDiff(file, token, previousDiff, fullContent), token);
                 if (token.IsCancellationRequested || _disposed) return;
                 bool unchanged = preserveDisplay && _displayedDiff != null &&
                     _displayedDiff.RawPatch == diff.RawPatch && _displayedDiff.Message == diff.Message &&
                     _displayedDiff.Added == diff.Added && _displayedDiff.Deleted == diff.Deleted;
                 _displayedDiff = diff;
+                _displayedFileKey = file.Key;
                 if (!unchanged) Lines = diff.Lines;
                 OnPropertyChanged(nameof(CanStageLines));
                 OnPropertyChanged(nameof(CanDiscardFile));
@@ -640,8 +680,9 @@ namespace HotKeyCommandApp.ViewModels
             _refreshCts?.Dispose();
             _diffCts?.Cancel();
             _diffCts?.Dispose();
-            _searchCts?.Cancel();
-            _searchCts?.Dispose();
+            var search = _searchCts;
+            _searchCts = null;
+            if (search != null) _ = CancelAndDisposeSearchAsync(search);
         }
 
         private void OnPropertyChanged([CallerMemberName] string name = null)
